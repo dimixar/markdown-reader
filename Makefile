@@ -5,13 +5,16 @@ APP := $(PRODUCTS)/Markdown Reader.app
 FONTS := Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Resources/mathFonts.bundle
 PROJECT := Markdown Reader.xcodeproj
 
-.PHONY: build run test check
+.PHONY: build run test check package
 build:
 	xcodebuild -quiet -project "$(PROJECT)" -scheme "Markdown Reader" -configuration Release -destination 'platform=macOS' -derivedDataPath "$(BUILD)/DerivedData" build
 	@echo "Built $(APP)"
 
 run: build
 	open "$(APP)"
+
+package: check
+	bash Scripts/package.sh
 
 # Reuse Xcode's pinned SwiftPM products. SwiftMath resolves its font resources
 # beside the executable for standalone tests, and in Resources for each host.
