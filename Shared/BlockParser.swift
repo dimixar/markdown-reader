@@ -1,0 +1,160 @@
+import Foundation
+
+/// Value-only output from the viewport's parsing worker. Font resolution,
+/// appearance and line wrapping are deliberately independent of parsing.
+struct ParsedBlock: Sendable {
+    struct Span: Sendable {
+        var text: String
+        var style: InlinePresentationIntent = []
+        var link: URL?
+        var isTableHeader = false
+        var math: String?
+    }
+
+    var spans: [Span]
+    // A row contains cells, each containing its own styled runs. Empty cells
+    // have no Foundation runs and must still occupy their original column.
+    var tableRows: [[[Span]]] = []
+    var tableAlignments: [PresentationIntent.TableColumn.Alignment] = []
+    var columns: Int { tableAlignments.count }
+    var mayUseReferences = false
+    var hasInlineMath = false
+
+    init(_ block: Block, source: MarkdownSource, references: [String: String]) {
+        var raw = source.text(block)
+        if raw.last?.isNewline == true { raw.removeLast() }
+        spans = []
+        switch block.kind {
+        case .code:
+            if block.isIndentedCode {
+                raw = raw.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+                    if line.hasPrefix("    ") { return line.dropFirst(4) }
+                    if line.hasPrefix("\t") { return line.dropFirst() }
+                    return line
+                }.joined(separator: "\n")
+            }
+            spans = [Span(text: raw)]
+            return
+        case .rule: return
+        default: break
+        }
+
+        mayUseReferences = raw.contains("[")
+        if let header = block.tableHeader {
+            guard header.columns <= 128 else { spans = [Span(text: raw)]; return }
+            // Supply the original schema even when seeking directly into the
+            // middle of a long table. Do not display that header a second time.
+            let input = block.isContinuation ? source.text(header.range) + raw : raw
+            // An optional opening pipe is significant to Foundation when the
+            // first cell starts with a list marker such as “1. Baseline”.
+            let fencedRows = input.split(whereSeparator: \.isNewline).map { line in
+                line.drop(while: { $0 == " " || $0 == "\t" }).first == "|" ? String(line) : "| " + line
+            }.joined(separator: "\n")
+            let markdown = Self.withDefinitions(fencedRows, references: references)
+            if let parsed = try? AttributedString(markdown: markdown),
+               parseTable(parsed, block: block, header: header) { return }
+            // Malformed rows should remain readable rather than disappear.
+            spans = [Span(text: raw)]
+            return
+        }
+        // Protect TeX backslashes and underscores from Markdown interpretation.
+        let inline = block.kind == .paragraph && raw.contains("$") ? InlineMath(raw) : nil
+        let markdown = Self.withDefinitions(inline?.masked ?? raw, references: references)
+        guard let parsed = try? AttributedString(markdown: markdown), !parsed.characters.isEmpty else {
+            spans = [Span(text: raw)]
+            return
+        }
+        var previous: Int?
+        for run in parsed.runs {
+            let components = run.presentationIntent?.components ?? []
+            var text = String(parsed[run.range].characters)
+            var prefix = ""
+            let newParagraph = previous != components.first?.identity
+            if newParagraph, previous != nil { prefix = "\n" }
+            previous = components.first?.identity
+            for (index, component) in components.enumerated() {
+                switch component.kind {
+                case .listItem(let ordinal) where newParagraph:
+                    let depth = components.filter { if case .listItem = $0.kind { return true }; return false }.count
+                    prefix += String(repeating: "    ", count: max(0, depth - 1))
+                    if text.hasPrefix("[ ] ") || text.lowercased().hasPrefix("[x] ") {
+                        prefix += text.hasPrefix("[ ] ") ? "☐  " : "☑  "
+                        text.removeFirst(4)
+                    } else if index + 1 < components.count, components[index + 1].kind == .orderedList {
+                        prefix += "\(ordinal).  "
+                    } else {
+                        prefix += "•  "
+                    }
+                default: continue
+                }
+                if case .listItem = component.kind { break }
+            }
+            if !prefix.isEmpty { spans.append(Span(text: prefix)) }
+            var style = run.inlinePresentationIntent ?? []
+            if style.contains(.softBreak) { text = " " }
+            if style.contains(.lineBreak) { text = "\n" }
+            if run.imageURL != nil { style.insert(.emphasized) }
+            if let inline, !inline.formulas.isEmpty {
+                var start = text.startIndex
+                for i in text.indices {
+                    guard let tex = inline.formulas[text[i]] else { continue }
+                    if start != i { spans.append(Span(text: String(text[start..<i]), style: style, link: run.link)) }
+                    let render = !style.contains(.code) && run.link == nil && run.imageURL == nil
+                    spans.append(Span(text: "$\(tex)$", style: style, link: run.link, math: render ? tex : nil))
+                    if render { hasInlineMath = true }
+                    start = text.index(after: i)
+                }
+                text = String(text[start...])
+            }
+            if !text.isEmpty { spans.append(Span(text: text, style: style, link: run.link)) }
+        }
+    }
+
+    private mutating func parseTable(_ parsed: AttributedString, block: Block, header: Block.TableHeader) -> Bool {
+        let rowCount = block.lineCount - (block.isContinuation ? 0 : 1)
+        guard rowCount > 0 else { return false }
+        var rows = Array(repeating: Array(repeating: [Span](), count: header.columns), count: rowCount)
+        var alignments: [PresentationIntent.TableColumn.Alignment] = []
+        for run in parsed.runs {
+            guard let components = run.presentationIntent?.components, components.count >= 3,
+                  case .tableCell(let column) = components[0].kind,
+                  case .table(let definitions) = components[2].kind,
+                  definitions.count == header.columns, column < header.columns else { return false }
+            if alignments.isEmpty { alignments = definitions.map(\.alignment) }
+            let row: Int
+            switch components[1].kind {
+            case .tableHeaderRow:
+                if block.isContinuation { continue }
+                row = 0
+            case .tableRow(let index): row = block.isContinuation ? index - 1 : index
+            default: return false
+            }
+            guard rows.indices.contains(row) else { return false }
+            var style = run.inlinePresentationIntent ?? []
+            if run.imageURL != nil { style.insert(.emphasized) }
+            rows[row][column].append(Span(text: String(parsed[run.range].characters), style: style,
+                                          link: run.link, isTableHeader: !block.isContinuation && row == 0))
+        }
+        guard !alignments.isEmpty else { return false }
+        tableRows = rows
+        tableAlignments = alignments
+        return true
+    }
+
+    // Let Foundation handle full, collapsed and shortcut reference syntax.
+    // Append only candidate definitions present in this one bounded fragment,
+    // never the entire global dictionary. Literal code stays literal.
+    private static func withDefinitions(_ raw: String, references: [String: String]) -> String {
+        guard !references.isEmpty, raw.contains("[") else { return raw }
+        var seen = Set<String>()
+        var result = raw
+        for candidate in raw.split(separator: "[", omittingEmptySubsequences: false).dropFirst() {
+            guard let end = candidate.firstIndex(of: "]") else { continue }
+            let label = String(candidate[..<end])
+            let key = MarkdownScanner.normalizedLabel(label)
+            guard let url = references[key], seen.insert(key).inserted else { continue }
+            result += "\n\n[\(label)]: <\(url)>"
+        }
+        return result
+    }
+}
