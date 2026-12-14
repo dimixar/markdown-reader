@@ -1,0 +1,426 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		000000000000000000000030 /* MermaidDiagrams */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/Graphite-Note/MermaidDiagrams.git";
+			requirement = { kind = exactVersion; version = 0.8.1; };
+		};
+		000000000000000000000031 /* SwiftMath */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mgriebling/SwiftMath.git";
+			requirement = { kind = exactVersion; version = 1.8.0; };
+		};
+		000000000000000000000040 /* MermaidDiagrams */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 000000000000000000000030;
+			productName = MermaidDiagrams;
+		};
+		000000000000000000000050 /* MermaidDiagrams in Frameworks */ = {
+			isa = PBXBuildFile;
+			productRef = 000000000000000000000040;
+		};
+		000000000000000000000041 /* SwiftMath */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 000000000000000000000031;
+			productName = SwiftMath;
+		};
+		000000000000000000000051 /* SwiftMath in Frameworks */ = {
+			isa = PBXBuildFile;
+			productRef = 000000000000000000000041;
+		};
+		000000000000000000000032 /* Markdown Reader Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (000000000000000000000050, 000000000000000000000051, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000042 /* MermaidDiagrams */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 000000000000000000000030;
+			productName = MermaidDiagrams;
+		};
+		000000000000000000000052 /* MermaidDiagrams in Frameworks */ = {
+			isa = PBXBuildFile;
+			productRef = 000000000000000000000042;
+		};
+		000000000000000000000043 /* SwiftMath */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 000000000000000000000031;
+			productName = SwiftMath;
+		};
+		000000000000000000000053 /* SwiftMath in Frameworks */ = {
+			isa = PBXBuildFile;
+			productRef = 000000000000000000000043;
+		};
+		000000000000000000000033 /* MarkdownPreview Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (000000000000000000000052, 000000000000000000000053, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000060 /* ThirdPartyNotices.txt */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text;
+			path = ThirdPartyNotices.txt;
+			sourceTree = "<group>";
+		};
+		000000000000000000000061 /* ThirdPartyNotices.txt in Resources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000060;
+		};
+		000000000000000000000025 /* AppIcon.icns */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = image.icns;
+			path = AppIcon.icns;
+			sourceTree = "<group>";
+		};
+		000000000000000000000026 /* AppIcon.icns in Resources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000025 /* AppIcon.icns */;
+		};
+		000000000000000000000027 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				000000000000000000000026 /* AppIcon.icns in Resources */,
+				000000000000000000000061 /* ThirdPartyNotices.txt in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000014 /* MarkdownPreview.appex in Embed App Extensions */ = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000000F /* MarkdownPreview.appex */;
+			settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); };
+		};
+		000000000000000000000016 /* AppDelegate.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000004 /* AppDelegate.swift */;
+		};
+		000000000000000000000017 /* ReaderWindowController.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000005 /* ReaderWindowController.swift */;
+		};
+		000000000000000000000018 /* DefaultAssociations.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000006 /* DefaultAssociations.swift */;
+		};
+		00000000000000000000001D /* PreviewViewController.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000009 /* PreviewViewController.swift */;
+		};
+		000000000000000000000012 /* Extension proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 000000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 000000000000000000000003;
+			remoteInfo = MarkdownPreview;
+		};
+		000000000000000000000015 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				000000000000000000000014 /* MarkdownPreview.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000004 /* AppDelegate.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = AppDelegate.swift;
+			sourceTree = "<group>";
+		};
+		000000000000000000000005 /* ReaderWindowController.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = ReaderWindowController.swift;
+			sourceTree = "<group>";
+		};
+		000000000000000000000006 /* DefaultAssociations.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = DefaultAssociations.swift;
+			sourceTree = "<group>";
+		};
+		000000000000000000000007 /* App/Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = Info.plist;
+			sourceTree = "<group>";
+		};
+		000000000000000000000009 /* PreviewViewController.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = PreviewViewController.swift;
+			sourceTree = "<group>";
+		};
+		00000000000000000000000A /* Preview/Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = Info.plist;
+			sourceTree = "<group>";
+		};
+		00000000000000000000000B /* Preview.entitlements */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = Preview.entitlements;
+			sourceTree = "<group>";
+		};
+		00000000000000000000000E /* Markdown Reader.app */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = "Markdown Reader.app";
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		00000000000000000000000F /* MarkdownPreview.appex */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.app-extension;
+			includeInIndex = 0;
+			path = "MarkdownPreview.appex";
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		00000000000000000000000D /* Shared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		000000000000000000000008 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000004 /* AppDelegate.swift */,
+				000000000000000000000005 /* ReaderWindowController.swift */,
+				000000000000000000000006 /* DefaultAssociations.swift */,
+				000000000000000000000007 /* App/Info.plist */,
+				000000000000000000000025 /* AppIcon.icns */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		00000000000000000000000C /* Preview */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000009 /* PreviewViewController.swift */,
+				00000000000000000000000A /* Preview/Info.plist */,
+				00000000000000000000000B /* Preview.entitlements */,
+			);
+			path = Preview;
+			sourceTree = "<group>";
+		};
+		000000000000000000000010 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				00000000000000000000000E /* Markdown Reader.app */,
+				00000000000000000000000F /* MarkdownPreview.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		000000000000000000000011 /* Root */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000008 /* App */,
+				00000000000000000000000C /* Preview */,
+				00000000000000000000000D /* Shared */,
+				000000000000000000000060 /* ThirdPartyNotices.txt */,
+				000000000000000000000010 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		000000000000000000000002 /* Markdown Reader */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 00000000000000000000001C /* Markdown Reader configurations */;
+			buildPhases = (
+				000000000000000000000019 /* Markdown Reader Sources */,
+				000000000000000000000032 /* Markdown Reader Frameworks */,
+				000000000000000000000027 /* Resources */,
+				000000000000000000000015 /* Embed App Extensions */,
+			);
+			dependencies = (
+				000000000000000000000013 /* Extension dependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				00000000000000000000000D /* Shared */,
+			);
+			name = "Markdown Reader";
+			productName = "Markdown Reader";
+			packageProductDependencies = (000000000000000000000040, 000000000000000000000041, );
+			productReference = 00000000000000000000000E /* Markdown Reader.app */;
+			productType = "com.apple.product-type.application";
+		};
+		000000000000000000000003 /* MarkdownPreview */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 000000000000000000000021 /* MarkdownPreview configurations */;
+			buildPhases = (
+				00000000000000000000001E /* MarkdownPreview Sources */,
+				000000000000000000000033 /* MarkdownPreview Frameworks */,
+			);
+			dependencies = (
+
+			);
+			fileSystemSynchronizedGroups = (
+				00000000000000000000000D /* Shared */,
+			);
+			name = "MarkdownPreview";
+			productName = "MarkdownPreview";
+			packageProductDependencies = (000000000000000000000042, 000000000000000000000043, );
+			productReference = 00000000000000000000000F /* MarkdownPreview.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		000000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			buildConfigurationList = 000000000000000000000024 /* Project configurations */;
+			developmentRegion = en;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 000000000000000000000011 /* Root */;
+			packageReferences = (000000000000000000000030, 000000000000000000000031, );
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 000000000000000000000010 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				000000000000000000000002 /* Markdown Reader */,
+				000000000000000000000003 /* MarkdownPreview */,
+			);
+		};
+		000000000000000000000019 /* Markdown Reader Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				000000000000000000000016 /* AppDelegate.swift in Sources */,
+				000000000000000000000017 /* ReaderWindowController.swift in Sources */,
+				000000000000000000000018 /* DefaultAssociations.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		00000000000000000000001E /* MarkdownPreview Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				00000000000000000000001D /* PreviewViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000013 /* Extension dependency */ = {
+			isa = PBXTargetDependency;
+			target = 000000000000000000000003 /* MarkdownPreview */;
+			targetProxy = 000000000000000000000012 /* Extension proxy */;
+		};
+		00000000000000000000001A /* Markdown Reader Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = App/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = local.markdownreader.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		00000000000000000000001B /* Markdown Reader Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = App/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = local.markdownreader.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		00000000000000000000001F /* MarkdownPreview Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Preview/Preview.entitlements;
+				INFOPLIST_FILE = Preview/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = local.markdownreader.app.preview;
+				SKIP_INSTALL = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		000000000000000000000020 /* MarkdownPreview Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Preview/Preview.entitlements;
+				INFOPLIST_FILE = Preview/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = local.markdownreader.app.preview;
+				SKIP_INSTALL = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		000000000000000000000022 /* Project Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 3;
+				GENERATE_INFOPLIST_FILE = NO;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 0.2.0;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		000000000000000000000023 /* Project Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 3;
+				GENERATE_INFOPLIST_FILE = NO;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 0.2.0;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+			};
+			name = Release;
+		};
+		00000000000000000000001C /* Markdown Reader configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00000000000000000000001A /* Markdown Reader Debug */,
+				00000000000000000000001B /* Markdown Reader Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000021 /* MarkdownPreview configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00000000000000000000001F /* MarkdownPreview Debug */,
+				000000000000000000000020 /* MarkdownPreview Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000024 /* Project configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				000000000000000000000022 /* Project Debug */,
+				000000000000000000000023 /* Project Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = 000000000000000000000001 /* Project object */;
+}

@@ -1,0 +1,24 @@
+{
+  "originHash" : "532d891165b53932059f5a9b999ea46d0ea1495fce5fa6f537ee0913859a0e30",
+  "pins" : [
+    {
+      "identity" : "mermaiddiagrams",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Graphite-Note/MermaidDiagrams.git",
+      "state" : {
+        "revision" : "b7d193333cd248d14e20fc58ca891b3bcd19ec5f",
+        "version" : "0.8.1"
+      }
+    },
+    {
+      "identity" : "swiftmath",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mgriebling/SwiftMath.git",
+      "state" : {
+        "revision" : "cd11ac420d1f064cea4b76378c82a9733d830da0",
+        "version" : "1.8.0"
+      }
+    }
+  ],
+  "version" : 3
+}
