@@ -1,0 +1,24 @@
+# Local builds, test fixtures and packaged releases
+/.artifacts/
+/dist/
+/build/
+DerivedData/
+*.xcarchive/
+*.xcresult/
+*.dSYM/
+
+# Per-user Xcode and SwiftPM state. Keep shared schemes and Package.resolved.
+xcuserdata/
+*.xcuserstate
+.build/
+
+# Local signing material and overrides
+*.p12
+*.p8
+*.provisionprofile
+*.mobileprovision
+*.local.xcconfig
+
+# Finder metadata
+.DS_Store
+._*
