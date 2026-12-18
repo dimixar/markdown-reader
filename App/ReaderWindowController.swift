@@ -6,7 +6,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSMenu
     var onOpenLink: ((URL) -> Void)?
     var onDrop: (([URL]) -> Void)?
     var onClose: (() -> Void)?
-    private let reader = ReaderView(frame: .zero)
+    private let reader = ReaderView(frame: .zero, host: .application)
     private var loadTask: Task<Void, Never>?
     private var loadGeneration = 0
     private var pendingFragment: String?

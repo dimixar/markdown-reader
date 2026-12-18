@@ -1,5 +1,29 @@
 import Foundation
 
+/// A deliberately narrow image syntax, not permission to read the target.
+/// Keep the original, undecoded destination for the app's local-file gate.
+struct StandaloneImage: Sendable {
+    let destination: String
+    let alt: String
+
+    init?(_ raw: String) {
+        guard raw.utf8.count <= Block.maximumBytes, !raw.contains(where: \.isNewline) else { return nil }
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        guard line.hasPrefix("!["), line.hasSuffix(")"), let close = line.firstIndex(of: "]") else { return nil }
+        let label = line[line.index(line.startIndex, offsetBy: 2)..<close]
+        guard !label.contains("["), !label.contains("\\") else { return nil }
+        let target = line[line.index(after: close)...].dropLast()
+        guard target.first == "(" else { return nil }
+        var path = target.dropFirst()
+        if path.first == "<", path.last == ">" {
+            path = path.dropFirst().dropLast()
+        } else if path.contains(where: { $0.isWhitespace || $0 == "(" || $0 == ")" }) { return nil }
+        guard !path.isEmpty, !path.contains("<"), !path.contains(">"), !path.contains("\\") else { return nil }
+        destination = String(path)
+        alt = label.allSatisfy(\.isWhitespace) ? "Image" : String(label)
+    }
+}
+
 /// Value-only output from the viewport's parsing worker. Font resolution,
 /// appearance and line wrapping are deliberately independent of parsing.
 struct ParsedBlock: Sendable {
@@ -21,11 +45,18 @@ struct ParsedBlock: Sendable {
     var hasInlineMath = false
     /// Display once, on the opening fragment only; continuations remain callouts.
     var calloutLabel: String?
+    var localImage: StandaloneImage?
 
     init(_ block: Block, source: MarkdownSource, references: [String: String]) {
         var raw = source.text(block)
         if raw.last?.isNewline == true { raw.removeLast() }
         spans = []
+        if block.kind == .paragraph, !block.isContinuation, !block.continues,
+           raw.hasPrefix("![") || raw.hasPrefix(" "), let image = StandaloneImage(raw) {
+            localImage = image
+            spans = [Span(text: image.alt, style: .emphasized)]
+            return
+        }
         switch block.kind {
         case .frontMatter:
             spans = [Span(text: raw)]

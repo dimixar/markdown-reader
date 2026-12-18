@@ -53,9 +53,19 @@ final class GraphicView: NSView {
 
     override var isFlipped: Bool { true }
 
+    private static let maximumImageHeight: CGFloat = 420
+
+    private static func usesSeparateToolbar(at width: CGFloat) -> Bool {
+        width < GraphicChrome.toolbarHeight * 2 + 32
+    }
+
+    static func imageBounds(forWidth width: CGFloat) -> CGSize {
+        let side = usesSeparateToolbar(at: width) ? GraphicChrome.inset : GraphicChrome.toolbarHeight
+        return CGSize(width: max(0, width - 2 * side), height: maximumImageHeight)
+    }
+
     init(width: CGFloat, graphic: RenderedGraphic?, placeholderHeight: CGFloat = 140) {
         let width = max(0, width)
-        let maximumImageHeight: CGFloat = 420
         let spacingBelow: CGFloat = 12
         let inset = GraphicChrome.inset
         image = graphic?.image
@@ -64,11 +74,8 @@ final class GraphicView: NSView {
         if let graphic {
             // Keep the content centered with equal gutters. On very narrow
             // columns give the button its own row rather than crowd the image.
-            let gutter = GraphicChrome.toolbarHeight
-            let separateToolbar = width < gutter * 2 + 32
-            let side = separateToolbar ? inset : gutter
-            let size = fittedGraphicSize(graphic.size,
-                in: NSSize(width: width - 2 * side, height: maximumImageHeight), allowUpscaling: false)
+            let separateToolbar = Self.usesSeparateToolbar(at: width)
+            let size = fittedGraphicSize(graphic.size, in: Self.imageBounds(forWidth: width), allowUpscaling: false)
             let row = separateToolbar ? size.height : max(GraphicChrome.buttonSize, size.height)
             let above = separateToolbar ? GraphicChrome.toolbarHeight : inset
             panelRect = NSRect(x: 0, y: 0, width: width, height: ceil(above + row + inset))
@@ -76,7 +83,7 @@ final class GraphicView: NSView {
                                 width: size.width, height: size.height)
         } else {
             let estimate = placeholderHeight.isFinite ? placeholderHeight : 140
-            let height = min(maximumImageHeight + GraphicChrome.toolbarHeight + inset + spacingBelow,
+            let height = min(Self.maximumImageHeight + GraphicChrome.toolbarHeight + inset + spacingBelow,
                              max(GraphicChrome.toolbarHeight, estimate))
             panelRect = NSRect(x: 0, y: 0, width: width, height: height - spacingBelow)
             imageFrame = .zero

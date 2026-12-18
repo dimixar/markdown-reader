@@ -25,11 +25,20 @@ final class BlockView: NSView {
     private(set) var tableView: TableView?
     private var preparedText: PreparedText?
     private(set) var graphicView: GraphicView?
+    // Hold the live-image reservation even if the cached bitmap is evicted.
+    // During expansion the reader freezes the viewport until the overlay closes.
+    private var localDisplay: LocalImageDisplay?
+    private var nativeLease: NativeImageLease?
     private(set) var awaitingGraphic = false
     var hasSelection: Bool { ((subviews.first as? NSTextView)?.selectedRange().length ?? 0) > 0 }
     var onExpand: ((RenderedGraphic) -> Void)?
     var onTableResize: (([CGFloat]?) -> Void)?
     override var isFlipped: Bool { true }
+
+    /// Keep a readable bitmap in place until the new screen's resolution is ready.
+    func invalidateLocalResolution() {
+        if localDisplay != nil { awaitingGraphic = true }
+    }
 
     /// Only the worker-prepared native text path can yield an empty shell.
     func detachTextView() -> ReaderTextView? {
@@ -39,13 +48,21 @@ final class BlockView: NSView {
 
     init(block: Block, parsed: ParsedBlock, width: CGFloat, size: CGFloat, delegate: NSTextViewDelegate,
          tableWidths: [CGFloat]? = nil, prepared: PreparedTable? = nil, textLayout: PreparedText? = nil,
-         graphic: GraphicResult? = nil, placeholderHeight: CGFloat = 140,
-         reusing takeView: (() -> ReaderTextView?)? = nil) {
+         graphic: GraphicResult? = nil, placeholderHeight: CGFloat = 140, allowsLocalImages: Bool = false,
+         nativeLease: NativeImageLease? = nil, reusing takeView: (() -> ReaderTextView?)? = nil) {
         kind = block.kind
-        awaitingGraphic = (block.graphic != nil || parsed.hasInlineMath) && graphic == nil
-        if block.graphic != nil, textLayout == nil {
+        self.nativeLease = nativeLease
+        let local = allowsLocalImages && parsed.localImage != nil
+        awaitingGraphic = (block.graphic != nil || parsed.hasInlineMath || local) && graphic == nil
+        if (block.graphic != nil || local), textLayout == nil {
             let image: RenderedGraphic?
-            if case .display(let value) = graphic { image = value } else { image = nil }
+            switch graphic {
+            case .display(let value): image = value
+            case .local(let display) where local:
+                localDisplay = display
+                image = display.graphic
+            default: image = nil
+            }
             let content = GraphicView(width: width, graphic: image, placeholderHeight: placeholderHeight)
             panel = .zero
             super.init(frame: content.frame)
@@ -98,7 +115,11 @@ final class BlockView: NSView {
         }
         let topPadding = block.isContinuation ? 0 : style.padding
         text.frame = NSRect(x: style.inset, y: style.above + topPadding, width: style.innerWidth, height: height)
-        let panelHeight = height + topPadding + (block.continues ? 0 : style.padding)
+        // Preserve the measured row on revisit while revalidating its file.
+        // Unlike a blank graphic placeholder, the alternative is selectable.
+        let pendingHeight = local && awaitingGraphic ? min(500, placeholderHeight - style.below) : 0
+        let panelHeight = max(pendingHeight,
+                              height + topPadding + (block.continues ? 0 : style.padding))
         panel = NSRect(x: 0, y: style.above, width: width, height: panelHeight)
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: style.above + panelHeight + style.below))
         addSubview(text)

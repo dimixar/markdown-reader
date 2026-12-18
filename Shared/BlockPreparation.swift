@@ -105,6 +105,27 @@ struct BlockPreparation: Sendable {
     let size: CGFloat
     let widths: [CGFloat]?
     let graphic: GraphicResult?
+    let nativeLease: NativeImageLease?
+
+    init(index: Int, block: Block, cached: ParsedBlock?, width: CGFloat, size: CGFloat,
+         widths: [CGFloat]?, graphic: GraphicResult?) {
+        self.index = index
+        self.block = block
+        self.cached = cached
+        self.width = width
+        self.size = size
+        self.widths = widths
+        // Count pending handoffs as live users, too. If several windows have
+        // exhausted the live allowance, prepare selectable text on the worker.
+        switch graphic {
+        case .display, .inline:
+            nativeLease = graphic.flatMap(GraphicCache.pinNative)
+            self.graphic = nativeLease == nil ? .source : graphic
+        default:
+            nativeLease = nil
+            self.graphic = graphic
+        }
+    }
 
     struct Output: Sendable {
         let request: BlockPreparation
@@ -128,6 +149,8 @@ struct BlockPreparation: Sendable {
                 return Output(request: self, parsed: fallback, textLayout: text)
             }
         } else if block.kind != .rule {
+            // Alt text remains selectable until a valid file has been decoded.
+            if case .local = graphic { return result }
             if block.graphic != nil {
                 guard case .source = graphic else { return result }
             }

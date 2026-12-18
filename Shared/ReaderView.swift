@@ -12,9 +12,9 @@ private actor ViewportWorker {
     typealias Prefix = (SourceFile, MarkdownScanner, [Block], Bool)
 
     func open(_ url: URL, limits: MarkdownScanner.IndexLimits, width: CGFloat,
-              size: CGFloat, height: CGFloat) throws -> Prefix {
+              size: CGFloat, height: CGFloat, captureParentIdentity: Bool) throws -> Prefix {
         try Task.checkCancellation()
-        let file = try SourceFile(url: url)
+        let file = try SourceFile(url: url, captureParentIdentity: captureParentIdentity)
         var scanner = MarkdownScanner(file: file, limits: limits)
         // Blank lines and definitions can fill a whole batch. Continue on
         // this worker until there's something to show, or actual EOF.
@@ -51,8 +51,8 @@ private actor ViewportWorker {
     }
 }
 
-/// The two hosts share everything up to following an external link. Quick Look
-/// never needs to open the containing application or call NSWorkspace.
+/// Only the app opts in to document-relative files and high-resolution zoom.
+/// Quick Look keeps the same selectable alt text without requesting image I/O.
 @MainActor
 final class ReaderView: NSView, NSTextViewDelegate {
     var onOpenLink: ((URL) -> Void)?
@@ -80,6 +80,9 @@ final class ReaderView: NSView, NSTextViewDelegate {
     }
     private var fileURL: URL?
     private var source: SourceFile?
+    private var imageRoot: LocalImageRoot?
+    private var imageScale: CGFloat = 1
+    var allowsLocalImages: Bool { imageRoot != nil }
     /// True only when the layout through EOF has been published, not on a safety limit.
     private(set) var isIndexComplete = false
     private var blocks: [Block] = []
@@ -108,7 +111,11 @@ final class ReaderView: NSView, NSTextViewDelegate {
     private var previousY: CGFloat = 0
     private var movement: CGFloat = 0
 
-    override init(frame: NSRect) {
+    enum Host { case application, preview }
+    private let host: Host
+
+    init(frame: NSRect, host: Host = .preview) {
+        self.host = host
         super.init(frame: frame)
         scroll.frame = bounds
         scroll.autoresizingMask = [.width, .height]
@@ -141,6 +148,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
         pendingAnchor = nil
         jumpAnchor = nil
         source = nil
+        imageRoot = nil
         fileURL = nil
         isIndexComplete = false
         closePreview()
@@ -151,7 +159,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
         references = [:]
         tableWidths = [:]
         parsed = [:]
-        clearViews()
+        clearViews(endingDocument: true)
         showNotice(nil)
         position(scrollY: 0)
     }
@@ -161,8 +169,10 @@ final class ReaderView: NSView, NSTextViewDelegate {
         cancel()
         let token = generation
         let width = columnWidth, size = fontSize, height = scroll.contentView.bounds.height
+        let captureParent = host == .application
         let opening = Task(priority: .userInitiated) { [worker] in
-            try await worker.open(url, limits: limits, width: width, size: size, height: height)
+            try await worker.open(url, limits: limits, width: width, size: size, height: height,
+                                  captureParentIdentity: captureParent)
         }
         self.opening = opening
         do {
@@ -173,6 +183,10 @@ final class ReaderView: NSView, NSTextViewDelegate {
             guard generation == token else { throw CancellationError() }
             fileURL = url
             source = file
+            if host == .application {
+                // No image resolution until the first eligible image is needed.
+                imageRoot = LocalImageRoot(documentURL: url, source: file)
+            }
             blocks = prefix
             headings = scanner.headings
             references = scanner.references
@@ -392,11 +406,34 @@ final class ReaderView: NSView, NSTextViewDelegate {
         viewportChanged()
     }
 
-    private func clearViews() {
-        graphics.reset()
+    private func clearViews(endingDocument: Bool = false) {
+        if endingDocument { graphics.endDocument() } else { graphics.reset() }
         textViews.removeAll()
         for view in rendered.values { view.removeFromSuperview() }
         rendered.removeAll()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshImageScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        refreshImageScale()
+    }
+
+    private func refreshImageScale() {
+        let scale = window?.backingScaleFactor ?? 1
+        guard host == .application, scale != imageScale else { return }
+        imageScale = scale
+        guard allowsLocalImages else { return }
+        if let i = graphics.activeIndex, parsed[i]?.localImage != nil { graphics.cancelActive() }
+        for (i, view) in rendered where parsed[i]?.localImage != nil {
+            graphics.discardLocal(i)
+            view.invalidateLocalResolution()
+        }
+        viewportChanged()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -473,7 +510,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
         let bounds = scroll.contentView.bounds
         let first = heights.index(at: bounds.minY - margin)
         var anchor = first
-        let replacingGraphic = changed.contains(first) && blocks[first].graphic != nil
+        let replacingGraphic = changed.contains(first) && (blocks[first].graphic != nil || parsed[first]?.localImage != nil)
         if replacingGraphic, bounds.minY > margin + heights.top(of: first) {
             var next = first + 1
             while next < blocks.count && margin + heights.top(of: next) < bounds.maxY {
@@ -501,6 +538,13 @@ final class ReaderView: NSView, NSTextViewDelegate {
 
     private func startGraphic(_ i: Int) {
         guard let content = parsed[i] else { return }
+        if let image = content.localImage {
+            guard let imageRoot else { return }
+            graphics.startLocal(i, root: imageRoot, destination: image.destination, label: image.alt,
+                                displayBounds: GraphicView.imageBounds(forWidth: columnWidth),
+                                backingScale: imageScale) { [weak self] in self?.viewportChanged() }
+            return
+        }
         graphics.start(i, parsed: content, kind: blocks[i].graphic, width: columnWidth,
                        size: fontSize, dark: lastDark) { [weak self] in self?.viewportChanged() }
     }
@@ -545,13 +589,17 @@ final class ReaderView: NSView, NSTextViewDelegate {
             let retained = firstPaint ? viewport : demand
             let wanted = settling == nil ? retained : viewport
             if let i = graphics.activeIndex,
-               !retained.contains(i) {
+               !retained.contains(i) || (!viewport.contains(i) && parsed[i]?.localImage != nil) {
                 graphics.cancelActive()
             }
             for (i, view) in rendered {
                 let changed = blocks[i].kind == .table ? tablesChanged : textChanged
                 let recolor = appearanceChanged && (blocks[i].graphic != nil || parsed[i]?.hasInlineMath == true)
-                if !retained.contains(i) || changed || recolor {
+                // Local images are never a second offscreen cache. Keep their
+                // measured height in the index, but release the lease at once.
+                let retireImage = !viewport.contains(i) && view.graphicView != nil && blocks[i].graphic == nil
+                if !viewport.contains(i), view.awaitingGraphic, parsed[i]?.localImage != nil { graphics.discardLocal(i) }
+                if !retained.contains(i) || changed || recolor || retireImage {
                     if !textChanged && !appearanceChanged, textViews.count < 12, let text = view.detachTextView() {
                         textViews.append(text)
                     }
@@ -576,6 +624,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
                     return viewport.count + 2 * min(abs(i - first), abs(i - last)) + (trailing ? 1 : 0)
                 }
                 ordered = wanted.filter { i in
+                    if !viewport.contains(i), parsed[i]?.localImage != nil { return false }
                     guard let view = rendered[i] else { return true }
                     guard !view.hasSelection, parsed[i] == nil || (view.awaitingGraphic && graphics.hasResult(i)) else { return false }
                     return true
@@ -584,7 +633,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 startVisibleGraphic(in: viewport)
                 if ordered.isEmpty, graphics.activeIndex == nil, settling == nil,
                    let i = wanted.filter({ !viewport.contains($0) && rendered[$0]?.awaitingGraphic == true
-                       && rendered[$0]?.hasSelection != true
+                       && parsed[$0]?.localImage == nil && rendered[$0]?.hasSelection != true
                        && !graphics.hasResult($0) }).min(by: { priority($0) < priority($1) }) {
                     startGraphic(i)
                 }
@@ -607,6 +656,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 if dense { break }
             }
             let definitions = references
+            let epoch = GraphicCache.shared.pressureEpoch
             let output = try await worker.prepare(requests, source: source, definitions: definitions)
             guard !Task.isCancelled, preview == nil else { return }
             guard references.count == definitions.count, columnWidth == lastWidth, tableWidth == lastTableWidth,
@@ -616,6 +666,9 @@ final class ReaderView: NSView, NSTextViewDelegate {
             let current = firstPaint || needsCoverage || settling != nil ? currentVisible : demand
             let relevant = output.filter { item in
                 let request = item.request
+                if request.nativeLease != nil, epoch != GraphicCache.shared.pressureEpoch { return false }
+                if case .local(let image) = request.graphic,
+                   !currentVisible.contains(request.index) || !graphics.canInstall(image, at: request.index) { return false }
                 let widths = request.block.tableHeader.flatMap { tableWidths[$0.range.lowerBound] }
                 return current.contains(request.index) && widths == request.widths
                     && rendered[request.index]?.hasSelection != true
@@ -644,7 +697,9 @@ final class ReaderView: NSView, NSTextViewDelegate {
         let view = BlockView(block: block, parsed: item.parsed, width: request.width, size: request.size,
                              delegate: self, tableWidths: request.widths, prepared: item.table, textLayout: item.textLayout,
                              graphic: request.graphic, placeholderHeight: heights.top(of: i + 1) - heights.top(of: i),
+                             allowsLocalImages: allowsLocalImages, nativeLease: request.nativeLease,
                              reusing: { self.textViews.popLast() })
+        if item.parsed.localImage != nil, request.graphic != nil { graphics.didInstall(i) }
         view.onExpand = { [weak self] image in self?.showPreview(image) }
         if let id = block.tableHeader?.range.lowerBound {
             view.tableView?.resizingEnabled = resizingTable == id
