@@ -344,6 +344,49 @@ func testScanner() throws {
     }
 
     do {
+        // Commit a loose continuation only when the complete sibling fits.
+        for size in [64, Block.maximumBytes] {
+            let intro = "9. Configure.\r\n\r\n    "
+            let end = "\r\n10. Start.\r\n"
+            let middle = String(repeating: "a", count: size - intro.utf8.count - end.utf8.count)
+            let full = intro + middle + end
+            let result = collect(full + "# After\n", limit: size)
+            precondition(result.blocks.map(\.kind) == [.list, .heading(1)])
+            precondition(result.blocks[0].range == 0..<size && result.blocks[0].lineCount == 4)
+            precondition(result.scanner.headings["after"] == size)
+            // Cutting the sibling's CRLF is not a complete match.
+            let split = collect(intro + middle + "x" + end + "# After\n", limit: size)
+            precondition(split.blocks.map(\.kind) == [.list, .code, .list, .heading(1)])
+            precondition(split.blocks[1].isIndentedCode && split.scanner.headings["after"] == size + 1)
+        }
+        for text in ["- One\n\n    - Nested\n- Two\n", "- One\n\n    > Quoted\n- Two\n",
+                     "3. One\n\n    Text\n5. Skipped\n", "- One\n\n    Text\n+ Different\n",
+                     "- One\n\n\tTabbed\n- Two\n", "- One\n\n    ```sh\n- Two\n",
+                     "- One\n\n    [id]: /literal\n- Two\n", "- One\n\n    $$x$$\n- Two\n"] {
+            let result = collect(text)
+            precondition(result.blocks.map(\.kind) == [.list, .code, .list])
+            precondition(result.blocks[1].isIndentedCode)
+        }
+        let definition = collect("- One\n\n  [doc]: /original\n- Two\n\n[doc]\n")
+        precondition(definition.scanner.references == ["doc": "/original"])
+        let display = collect("- One\n\n   $$x$$\n- Two\n")
+        precondition(display.blocks.map(\.graphic) == [nil, .math, nil])
+    }
+
+    do {
+        let key = "---\nname: arm64\n"
+        let comment = "## Install\n"
+        let valid = collect(key + comment + "mode: test\n---\n")
+        precondition(valid.blocks.map(\.kind) == [.frontMatter] && valid.scanner.headings.isEmpty)
+        let prose = collect(key + "\n" + comment + "Run make.\n---\n")
+        precondition(prose.blocks.first?.kind == .rule && prose.scanner.headings["install"] == key.utf8.count + 1)
+        for count in [62, 63] {
+            let candidate = collect(key + String(repeating: "# comment\n", count: count) + "---\n")
+            precondition(candidate.blocks.first?.kind == (count == 62 ? .frontMatter : .rule))
+        }
+    }
+
+    do {
         // Demand-based callers can stop after one descriptor; no later heading
         // or reference should have been indexed eagerly by next().
         let prefix = "First paragraph.\n\n"

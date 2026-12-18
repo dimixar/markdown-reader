@@ -582,6 +582,13 @@ struct MarkdownScanner: Sendable {
                 guard i > line.start, i < line.contentEnd, bytes[i] == 58,
                       i + 1 == line.contentEnd || bytes[i + 1] == 32 || bytes[i + 1] == 9 else { return nil }
                 hasKey = true
+            } else if hasKey, line.start < line.contentEnd {
+                // A top-level plain word or sentence cannot continue a mapping
+                // without a key separator. Leave ambiguous YAML alone: comments
+                // (even ##), indentation, sequence entries and flow delimiters.
+                let first = bytes[line.start]
+                if ((65...90).contains(first) || (97...122).contains(first)),
+                   !bytes[line.content].contains(58) { return nil }
             }
             cursor = line.end
             lines += 1
@@ -774,6 +781,7 @@ struct MarkdownScanner: Sendable {
         var tableHeader: Block.TableHeader?
         var literalRow = false
         var allowsLazyQuote = lazyQuote
+        var previousListLine: Line?
         var maxLines = Int.max
         if case .table(let header) = mode {
             tableHeader = header
@@ -787,7 +795,17 @@ struct MarkdownScanner: Sendable {
             if remaining < 4 && cursor > start { break }
             let fullLine = readLine(bytes, at: cursor, budget: maximumBlockBytes)
             if cursor != start || isContinuation {
-                if !isMidLine && !belongs(bytes, fullLine, to: mode, allowsLazyQuote: allowsLazyQuote) { break }
+                if !isMidLine && !belongs(bytes, fullLine, to: mode, allowsLazyQuote: allowsLazyQuote) {
+                    guard let item = previousListLine,
+                          let sibling = looseListSibling(bytes, item: item, blank: fullLine, budget: remaining)
+                    else { break }
+                    // Reserve the entire blank + paragraph + sibling together;
+                    // never commit a guess that requires another fragment.
+                    cursor = sibling.end
+                    lineCount += 3
+                    previousListLine = sibling
+                    continue
+                }
                 if case .paragraph = mode, !isMidLine,
                    let level = setextLevel(bytes, fullLine), !isContinuation {
                     let titleEnd = cursor
@@ -805,6 +823,8 @@ struct MarkdownScanner: Sendable {
                 literalRow = true
             }
             switch mode {
+            case .list:
+                previousListLine = isMidLine ? nil : fullLine
             case .quote, .callout:
                 // A marked blank ends lazy continuation. Carry the decision
                 // across oversized whitespace until the physical line ends.
@@ -963,37 +983,96 @@ struct MarkdownScanner: Sendable {
         return start..<end
     }
 
-    // Only a whole, plain [label](destination) title gets a label-only slug.
-    // Leave ambiguous syntax on the existing path; do not parse inline Markdown here.
-    private func headingSlugRange(_ bytes: Bytes, _ range: Range<Int>) -> Range<Int> {
-        var start = range.lowerBound, end = range.upperBound
-        // Setext includes leading indentation and a trailing newline; ATX is trimmed.
-        while start < end && bytes[start] == 32 { start += 1 }
-        guard start < end, bytes[start] == 91 else { return range }
-        while end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9
-                              || bytes[end - 1] == 10 || bytes[end - 1] == 13) { end -= 1 }
-        guard end - start >= 6, bytes[end - 1] == 41 else { return range }
-        let label = start + 1
-        var close = label
-        while close < end && bytes[close] != 93 {
-            switch bytes[close] {
-            case 0...31, 60, 62, 91, 92, 96: return range
-            default: close += 1
+    // Only strip simple inline destinations and unambiguous paired underscores.
+    // Any unsupported structure restores the entire raw title. Asterisks are
+    // already discarded by the slug sanitizer. No Markdown parse or alias index.
+    private func decoratedHeading(_ bytes: Bytes, _ range: Range<Int>) -> String? {
+        guard range.count <= Block.maximumBytes,
+              bytes[range].contains(where: { $0 == 91 || $0 == 95 }) else { return nil }
+        var end = range.upperBound
+        while end > range.lowerBound && (bytes[end - 1] == 10 || bytes[end - 1] == 13) { end -= 1 }
+        var i = range.lowerBound, copied = i
+        var result: [UInt8] = []
+        var label: Int?
+        var labelStart = 0
+        var emphasis: Range<Int>?
+        func hasSlug(_ text: String) -> Bool {
+            text.unicodeScalars.contains { $0 == "_" || CharacterSet.alphanumerics.contains($0) }
+        }
+        func omit(_ removed: Range<Int>) {
+            result.append(contentsOf: bytes[copied..<removed.lowerBound])
+            copied = removed.upperBound
+        }
+        func boundary(_ byte: UInt8) -> Bool {
+            switch byte {
+            case 32, 33, 34, 39...42, 44...47, 58, 59, 63, 91, 93: return true
+            default: return false
             }
         }
-        guard close > label, bytes[label] != 32, bytes[close - 1] != 32,
-              end - close >= 4, bytes[close + 1] == 40 else { return range }
-        for byte in bytes[(close + 2)..<(end - 1)] {
+        while i < end {
+            let start = i, byte = bytes[i]
+            i += 1
             switch byte {
-            case 0...32, 40, 41, 60, 62, 92, 96, 127: return range
+            case 0...31, 60, 62, 92: return nil // multiline, HTML, escapes
+            case 36 where label != nil: continue // Dollars in links are literal, not math.
+            case 36, 96: // Keep simple math and code spans verbatim.
+                guard label == nil else { return nil }
+                while i < end && bytes[i] != byte {
+                    if bytes[i] == 10 || bytes[i] == 13 || (byte == 36 && bytes[i] == 92) { return nil }
+                    i += 1
+                }
+                guard i < end, i > start + 1 else { return nil }
+                i += 1
+            case 91: // Single-level [label](destination), not an image.
+                guard label == nil, emphasis == nil, start == range.lowerBound || bytes[start - 1] != 33 else { return nil }
+                omit(start..<i)
+                labelStart = result.count
+                label = i
+            case 93:
+                guard let first = label, start > first,
+                      bytes[first] != 32, bytes[start - 1] != 32,
+                      i < end, bytes[i] == 40 else { return nil }
+                i += 1
+                let destination = i
+                while i < end && bytes[i] != 41 {
+                    switch bytes[i] {
+                    case 0...32, 40, 60, 62, 92, 96, 127: return nil
+                    default: i += 1
+                    }
+                }
+                guard i < end, i > destination else { return nil }
+                i += 1
+                omit(start..<i)
+                // Test after removing emphasis: an icon may otherwise lose its only slug.
+                guard hasSlug(String(decoding: result[labelStart...], as: UTF8.self)) else { return nil }
+                label = nil
+                emphasis = nil
+            case 95:
+                while i < end && bytes[i] == 95 { i += 1 }
+                let width = i - start
+                let left = start == range.lowerBound || boundary(bytes[start - 1])
+                let right = i == end || boundary(bytes[i])
+                // Only omit the opener once there is a matching close. Identifiers
+                // such as [_private](guide.md) keep their literal underscores.
+                if left && !right {
+                    if label == nil && (width > 2 || emphasis != nil) { return nil }
+                    emphasis = width <= 2 ? start..<i : nil
+                } else if !left && right, let opener = emphasis {
+                    emphasis = nil
+                    guard width == opener.count else {
+                        if label != nil { continue }
+                        return nil
+                    }
+                    omit(opener)
+                    omit(start..<i)
+                }
             default: continue
             }
         }
-        // Never replace a reachable legacy slug with an empty one.
-        guard String(decoding: bytes[label..<close], as: UTF8.self).unicodeScalars.contains(where: {
-            $0 == "_" || CharacterSet.alphanumerics.contains($0)
-        }) else { return range }
-        return label..<close
+        guard label == nil, emphasis == nil, copied != range.lowerBound else { return nil }
+        result.append(contentsOf: bytes[copied..<end])
+        let text = String(decoding: result, as: UTF8.self)
+        return hasSlug(text) ? text : nil
     }
 
     private func setextLevel(_ bytes: Bytes, _ line: Line) -> UInt8? {
@@ -1038,6 +1117,49 @@ struct MarkdownScanner: Sendable {
             cursor += 1
         } else { return false }
         return cursor == line.contentEnd || bytes[cursor] == 32 || bytes[cursor] == 9
+    }
+
+    // A conservative loose item: one blank, one indented paragraph, then an
+    // unambiguous sibling. No indentation stack or cross-fragment lookbehind.
+    private func looseListSibling(_ bytes: Bytes, item: Line, blank: Line, budget: Int) -> Line? {
+        guard isBlank(bytes, blank), blank.end < bytes.count,
+              let marker = simpleListMarker(bytes, item) else { return nil }
+        let remaining = budget - (blank.end - blank.start)
+        guard remaining >= 4 else { return nil }
+        let paragraph = readLine(bytes, at: blank.end, budget: remaining)
+        guard paragraph.complete, paragraph.end < bytes.count else { return nil }
+        let text = contentStart(bytes, paragraph)
+        let columns = text - paragraph.start
+        // Only reclassify what would otherwise be indented code. Shallower
+        // lines can be top-level definitions or graphics; don't absorb them.
+        guard columns >= max(4, marker.column), columns < marker.column + 4,
+              text < paragraph.contentEnd, bytes[text] != 9,
+              bytes[text] != 91, bytes[text] != 60 else { return nil }
+        let content = Line(start: text, contentEnd: paragraph.contentEnd, end: paragraph.end, complete: true)
+        guard !isList(bytes, content), !isQuote(bytes, content), !isRule(bytes, content),
+              atxLevel(bytes, content) == nil, openingFence(bytes, content) == nil,
+              displayOpeningEnd(bytes, content) == nil else { return nil }
+        let available = budget - (paragraph.end - blank.start)
+        guard available >= 3 else { return nil }
+        let sibling = readLine(bytes, at: paragraph.end, budget: available)
+        guard let next = simpleListMarker(bytes, sibling), next.delimiter == marker.delimiter,
+              next.ordinal == marker.ordinal.map({ $0 + 1 }) else { return nil }
+        return sibling
+    }
+
+    private func simpleListMarker(_ bytes: Bytes, _ line: Line) -> (delimiter: UInt8, column: Int, ordinal: Int?)? {
+        guard line.complete, isList(bytes, line), bytes[line.start] != 32, !isRule(bytes, line) else { return nil }
+        // isList already bounded the optional decimal prefix to nine digits.
+        var i = line.start, number = 0
+        while i < line.contentEnd && (48...57).contains(bytes[i]) {
+            number = number * 10 + Int(bytes[i] - 48)
+            i += 1
+        }
+        let text = i + 2
+        guard text < line.contentEnd, bytes[i + 1] == 32, bytes[text] != 32, bytes[text] != 9 else { return nil }
+        let body = Line(start: text, contentEnd: line.contentEnd, end: line.end, complete: true)
+        guard !isList(bytes, body), !isQuote(bytes, body), openingFence(bytes, body) == nil else { return nil }
+        return (bytes[i], text - line.start, i == line.start ? nil : number)
     }
 
     private func openingFence(_ bytes: Bytes, _ line: Line) -> Fence? {
@@ -1215,8 +1337,8 @@ struct MarkdownScanner: Sendable {
                 return
             }
         }
-        let slugRange = complete ? headingSlugRange(bytes, range) : range
-        let title = String(decoding: bytes[slugRange], as: UTF8.self).lowercased()
+        let decorated = complete ? decoratedHeading(bytes, range) : nil
+        let title = (decorated ?? String(decoding: bytes[range], as: UTF8.self)).lowercased()
         var slug = ""
         // GitHub-like slugs, intentionally not a promise of GitHub's full inline
         // HTML/entity/emoji normalization. Ordinary Unicode letters are retained.

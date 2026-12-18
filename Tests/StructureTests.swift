@@ -23,6 +23,19 @@ func testStructure() throws {
         precondition(scan("---\n[doc](https://example.com)\n---\n").1.first?.kind == .rule)
         let oversized = "---\nkey: " + String(repeating: "a", count: 100) + "\n---\n"
         precondition(scan(oversized).1.first?.kind == .rule)
+
+        let prose = "---\nNote: Supports arm64.\n\n## Install\nRun make.\n---\n"
+        let (_, markdown, index) = scan(prose, size: Block.maximumBytes)
+        precondition(markdown.first?.kind == .rule && markdown.contains { $0.kind == .heading(2) })
+        precondition(index.headings["install"] == "---\nNote: Supports arm64.\n\n".utf8.count)
+
+        let yaml = "---\ntitle: Release notes\n\n## Install\ntags:\n- install\n- updates\n"
+            + "options:\n  enabled: true\ndescription: |\n  Install the arm64 build.\nmode: test\n---\n"
+        let (yamlSource, yamlBlocks, yamlIndex) = scan(yaml + "# After\n", size: Block.maximumBytes)
+        precondition(yamlBlocks.map(\.kind) == [.frontMatter, .heading(1)])
+        precondition(yamlSource.text(yamlBlocks[0]) == yaml && yamlIndex.headings["install"] == nil)
+        let literal = ParsedBlock(yamlBlocks[0], source: yamlSource, references: [:])
+        precondition(literal.spans.count == 1 && literal.spans[0].text == String(yaml.dropLast()))
     }
     do {
         let (source, blocks, _) = scan("> [!NOTE]\n> First\n> second\n\n> [!UNKNOWN]\n> Literal\n")
@@ -60,6 +73,32 @@ func testStructure() throws {
         precondition(parsed.columns == 2 && parsed.tableRows[0][0].map(\.text).joined() == "A | B")
         precondition(scan("| A | B |\n| --- |\n").1.first?.kind != .table)
         precondition(scan("a \\| b\n--- | ---\n").1.first?.kind != .table)
+    }
+    do {
+        let loose = [
+            ("- Configure.\n\n    Set **LOG_LEVEL**.\n- Start.", "•  Configure.\n   Set LOG_LEVEL.\n•  Start."),
+            ("3. Configure.\n\n    Set **LOG_LEVEL**.\n4. Start.", "3.  Configure.\n    Set LOG_LEVEL.\n4.  Start.")
+        ]
+        for (markdown, displayed) in loose {
+            let (source, blocks, _) = scan(markdown)
+            precondition(blocks.map(\.kind) == [.list] && source.text(blocks[0]) == markdown)
+            let spans = ParsedBlock(blocks[0], source: source, references: [:]).spans
+            precondition(spans.map(\.text).joined() == displayed)
+            precondition(spans.filter { $0.style.contains(.stronglyEmphasized) }.map(\.text) == ["LOG_LEVEL"])
+        }
+
+        let genuine = "- Configure.\n\n      printf(\"a\")\n- Start."
+        let (source, blocks, _) = scan(genuine)
+        precondition(blocks.map(\.kind) == [.list, .code, .list] && blocks[1].isIndentedCode)
+        precondition(ParsedBlock(blocks[1], source: source, references: [:]).spans.map(\.text).joined() == "  printf(\"a\")")
+        let guardCases = [
+            "3. Configure.\n\n       printf(\"a\")\n4. Start.", // marker's content indent plus four
+            "- Configure.\n\n\n    Set **LOG_LEVEL**.\n- Start.", // more than one blank
+            "- Configure.\n  - example\n    8. Inner: code\n\n    Set **LOG_LEVEL**.\n- Start.", // ambiguous nesting
+            "- " + String(repeating: "x", count: 42) + "\n\n    Set **LOG_LEVEL**.\n- Start." // exceeds fragment cap
+        ]
+        for markdown in guardCases { precondition(scan(markdown).1.map(\.kind) == [.list, .code, .list]) }
+        precondition(scan("- Configure.\n\n    printf(\"a\")").1.map(\.kind) == [.list, .code])
     }
     do {
         let text = "```Swift\r\nhello\r\n```\r\n```\n```\n```python\n" + String(repeating: "x", count: 100)

@@ -215,10 +215,17 @@ struct ReaderTests {
     }
 
     @MainActor private static func testLinkedHeadings() async throws {
-        // Only a simple link occupying the whole title changes its anchor.
+        // Keep simple label text and paired emphasis, but never remove part
+        // of a destination when a later construct makes the title ambiguous.
         for (markdown, slug) in [
             ("  [Café 你好](données.md)  \r\n===\r\n", "café-你好"),
             ("# [foo_bar](guide.md) ##", "foo_bar"),
+            ("# [Cost $5](guide.md)", "cost-5"),
+            ("# [_private](guide.md)", "_private"),
+            ("# [___private](guide.md)", "___private"),
+            ("# [__init_](guide.md)", "__init_"),
+            ("# [__init__](guide.md)", "init"),
+            ("# [_private](a) and [_public_](b)", "_private-and-public"),
             ("# foo_bar", "foo_bar"),
             ("# [Install](guide.md", "installguidemd"),
             ("# [Install](guide.md \"Title\")", "installguidemd-title"),
@@ -226,9 +233,25 @@ struct ReaderTests {
             ("# `[Install](guide.md)`", "installguidemd"),
             (#"# \[Install](guide.md)"#, "installguidemd"),
             (#"# [Install](guide\).md)"#, "installguidemd"),
-            ("# See [Install](guide.md)", "see-installguidemd"),
+            ("# See [Install](guide.md)", "see-install"),
+            ("# See [Install](guide.md) and [Setup](setup.md)", "see-install-and-setup"),
+            ("# _Install_ [the **tool**](setup.md)", "install-the-tool"),
+            ("# [hello_world](guide.md) and `use_me`", "hello_world-and-use_me"),
+            ("[_Café_](c.md) and [你好](n.md)\r\n===\r\n", "café-and-你好"),
+            ("# (_Install_): __foo_bar__!", "install-foo_bar"),
+            ("# [Read](guide.md) `$x$ [a](b)` $x_i$", "read-x-ab-x_i"),
+            (#"# \_raw\_"#, "_raw_"),
+            ("# ![pic](image.png)", "picimagepng"),
+            ("# [A](one) then [B][id]", "aone-then-bid"),
+            ("# [A](one) then [B](unfinished", "aone-then-bunfinished"),
+            ("# [A](one) then _unfinished", "aone-then-_unfinished"),
+            ("# [A](one) then `unfinished", "aone-then-unfinished"),
+            ("# [A](one) then [B](two(nested))", "aone-then-btwonested"),
             ("# [ ](guide.md)", "guidemd"),
-            ("# [🎉](guide.md)", "guidemd")
+            ("# [🎉](guide.md)", "guidemd"),
+            ("# [_🎉_](guide.md)", "__guidemd"),
+            ("# [__🎉__](guide.md)", "____guidemd"),
+            ("# _🎉_", "__")
         ] {
             var scanner = MarkdownScanner(source: MarkdownSource(data: Data(markdown.utf8)))
             _ = scanner.next()
@@ -246,7 +269,9 @@ struct ReaderTests {
         let prefix = "[second](#install-1)\n\n"
         let first = "# [Install](guide.md) ##\n\n" + filler
         let second = "Install\n=======\n\n" + filler
-        let markdown = prefix + first + second + "# Install-1\n"
+        let original = prefix + first + second + "# Install-1\n\n" + filler
+        let mixed = "# _Install_ [the **tool**](setup.md)\n\n" + filler
+        let markdown = original + mixed + "Install the tool\n================\n"
         let url = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("linked-headings.md")
         try Data(markdown.utf8).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -259,7 +284,9 @@ struct ReaderTests {
         }
         let secondOffset = prefix.utf8.count + first.utf8.count
         precondition(scan.headings == ["install": prefix.utf8.count, "install-1": secondOffset,
-                                       "install-1-1": secondOffset + second.utf8.count])
+                                       "install-1-1": secondOffset + second.utf8.count,
+                                       "install-the-tool": original.utf8.count,
+                                       "install-the-tool-1": original.utf8.count + mixed.utf8.count])
         // First key + base (7 + 7) and the numbered duplicate (9) fit exactly.
         var capped = MarkdownScanner(file: file, limits: .init(headingBytes: 23))
         _ = try capped.scanBatch(maximumBytes: 128 * 1024, maximumBlocks: 512)
@@ -275,23 +302,29 @@ struct ReaderTests {
                 $0.frame.intersects(scroll.contentView.bounds) && ($0.subviews.first as? NSTextView)?.string == value
             }?.subviews.first as? NSTextView
         }
-        // Both destinations display “Install”; only the first carries the outbound link.
-        func waitForHeading(destination: String?) async throws {
+        // In each duplicate pair only the first heading carries an outbound link.
+        func waitForHeading(_ value: String, destination: String?) async throws {
             for _ in 0..<600 {
-                if reader.isIndexComplete, let heading = visible("Install") {
-                    let link = heading.textStorage!.attribute(.link, at: 0, effectiveRange: nil) as? URL
+                if reader.isIndexComplete, let storage = visible(value)?.textStorage {
+                    let link = (0..<storage.length).compactMap {
+                        storage.attribute(.link, at: $0, effectiveRange: nil) as? URL
+                    }.first
                     if link?.relativeString == destination { return }
                 }
                 try await Task.sleep(for: .milliseconds(5))
             }
-            preconditionFailure("Did not reach the expected Install heading")
+            preconditionFailure("Did not reach the expected \(value) heading")
         }
         let link = visible("second")!
         let target = link.textStorage!.attribute(.link, at: 0, effectiveRange: nil) as! URL
         precondition(reader.textView(link, clickedOnLink: target, at: 0))
-        try await waitForHeading(destination: nil)
+        try await waitForHeading("Install", destination: nil)
         reader.jump(to: "install")
-        try await waitForHeading(destination: "guide.md")
+        try await waitForHeading("Install", destination: "guide.md")
+        reader.jump(to: "install-the-tool")
+        try await waitForHeading("Install the tool", destination: "setup.md")
+        reader.jump(to: "install-the-tool-1")
+        try await waitForHeading("Install the tool", destination: nil)
     }
 
     /// Run real TextKit layout without opening a window, changing a default, or

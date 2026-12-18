@@ -125,6 +125,7 @@ struct ParsedBlock: Sendable {
             return
         }
         var previous: Int?
+        var previousListItem: Int?
         for run in parsed.runs {
             let components = run.presentationIntent?.components ?? []
             var text = String(parsed[run.range].characters)
@@ -137,14 +138,20 @@ struct ParsedBlock: Sendable {
                 case .listItem(let ordinal) where newParagraph:
                     let depth = components.filter { if case .listItem = $0.kind { return true }; return false }.count
                     prefix += String(repeating: "    ", count: max(0, depth - 1))
-                    if text.hasPrefix("[ ] ") || text.lowercased().hasPrefix("[x] ") {
+                    let ordered = index + 1 < components.count && components[index + 1].kind == .orderedList
+                    if previousListItem == component.identity {
+                        // A new paragraph in this item gets alignment, not a
+                        // second bullet, ordinal or interpreted task marker.
+                        prefix += String(repeating: " ", count: ordered ? String(ordinal).count + 3 : 3)
+                    } else if text.hasPrefix("[ ] ") || text.lowercased().hasPrefix("[x] ") {
                         prefix += text.hasPrefix("[ ] ") ? "☐  " : "☑  "
                         text.removeFirst(4)
-                    } else if index + 1 < components.count, components[index + 1].kind == .orderedList {
+                    } else if ordered {
                         prefix += "\(ordinal).  "
                     } else {
                         prefix += "•  "
                     }
+                    previousListItem = component.identity
                 default: continue
                 }
                 if case .listItem = component.kind { break }

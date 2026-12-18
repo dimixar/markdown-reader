@@ -10,6 +10,7 @@ extension ReaderTests {
             blockStorage()
             try sourceScanParity(root)
             try sourceScanBoundaries(root)
+            try boundedStructure(root)
             try invisiblePrefixes(root)
             try sourceScanLimits(root)
             try await sourceReadSafety(root)
@@ -197,6 +198,37 @@ extension ReaderTests {
                     precondition(parsed.tableRows.first?.map { $0.map(\.text).joined() } == ["next", "okay", "3"])
                 }
             }
+        }
+    }
+
+    private static func boundedStructure(_ root: URL) throws {
+        let note = "\u{FEFF}---\r\nNote: Supports arm64.\r\n\r\n"
+        let start = note + "## Install\r\nRun make.\r\n---\r\n\r\n"
+        // Put the loose-list blank exactly at the 128 KiB boundary.
+        let marker = "3. Configure.\r\n"
+        let padding = 128 * 1024 - start.utf8.count - marker.utf8.count - 2
+        let before = start + String(repeating: "x", count: padding) + "\n\n"
+        let list = marker + "\r\n    Set **LOG_LEVEL**.\r\n4. Start.\r\n"
+        let title = "# See [Install](guide.md) and _Setup_\n"
+        let url = root.appendingPathComponent("structure-boundary.md")
+        try Data((before + list + title).utf8).write(to: url)
+        let file = try SourceFile(url: url)
+        for budget in [1, 128 * 1024] {
+            var scanner = MarkdownScanner(file: file)
+            var lists: [Block] = []
+            var read = 0
+            while true {
+                let batch = try scanner.scanBatch(maximumBytes: budget, maximumBlocks: 96)
+                read += batch.bytesRead
+                precondition(!batch.blocks.contains { $0.kind == .frontMatter || $0.kind == .code })
+                lists.append(contentsOf: batch.blocks.filter { $0.kind == .list })
+                if batch.isAtEnd { break }
+            }
+            precondition(read == file.length && lists.count == 1 && lists[0].lineCount == 4)
+            let fragment = try file.fragment(for: lists[0])
+            precondition(fragment.text(lists[0]) == list)
+            precondition(scanner.headings["install"] == note.utf8.count)
+            precondition(scanner.headings["see-install-and-setup"] == before.utf8.count + list.utf8.count)
         }
     }
 
