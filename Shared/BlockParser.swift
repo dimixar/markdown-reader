@@ -88,7 +88,19 @@ struct ParsedBlock: Sendable {
             guard header.columns <= 128 else { spans = [Span(text: raw)]; return }
             // Supply the original schema even when seeking directly into the
             // middle of a long table. Do not display that header a second time.
-            let input = block.isContinuation ? source.text(header.range) + raw : raw
+            // Do not charge a synthetic continuation header against the
+            // formula allowance. Keep larger grids on the plain path and
+            // leave entity-bearing sources alone (entities can alias masks).
+            let syntheticHeader = block.isContinuation ? source.text(header.range) : ""
+            let rows = block.lineCount - (block.isContinuation ? 0 : 1)
+            var tableMath: InlineMath?
+            if rows > 0, rows <= 32 / max(1, header.columns), raw.utf8.contains(36),
+               !raw.contains("&#"), !syntheticHeader.contains("&#"),
+               !syntheticHeader.unicodeScalars.contains(where: { (0xE000..<0xE010).contains($0.value) }) {
+                let candidate = InlineMath(raw, references: references, tableCells: true)
+                if (1...8).contains(candidate.formulas.count) { tableMath = candidate }
+            }
+            let input = syntheticHeader + (tableMath?.masked ?? raw)
             // An optional opening pipe is significant to Foundation when the
             // first cell starts with a list marker such as “1. Baseline”.
             let fencedRows = input.split(whereSeparator: \.isNewline).map { line in
@@ -96,13 +108,20 @@ struct ParsedBlock: Sendable {
             }.joined(separator: "\n")
             let markdown = Self.withDefinitions(fencedRows, references: references)
             if let parsed = try? AttributedString(markdown: markdown),
-               parseTable(parsed, block: block, header: header) { return }
+               parseTable(parsed, block: block, header: header, inline: tableMath) { return }
             // Malformed rows should remain readable rather than disappear.
             spans = [Span(text: raw)]
             return
         }
         // Protect TeX backslashes and underscores from Markdown interpretation.
-        let inline = block.kind == .paragraph && raw.contains("$") ? InlineMath(raw) : nil
+        // Tables have their own smaller fragment budget above; code and
+        // front matter returned before reaching this point.
+        let supportsInlineMath: Bool
+        switch block.kind {
+        case .paragraph, .heading, .list, .quote, .callout: supportsInlineMath = true
+        default: supportsInlineMath = false
+        }
+        let inline = supportsInlineMath && raw.contains("$") ? InlineMath(raw, references: references) : nil
         let markdown = Self.withDefinitions(inline?.masked ?? raw, references: references)
         guard let parsed = try? AttributedString(markdown: markdown), !parsed.characters.isEmpty else {
             spans = [Span(text: raw)]
@@ -139,26 +158,38 @@ struct ParsedBlock: Sendable {
             if style.contains(.lineBreak) { text = "\n" }
             if run.imageURL != nil { style.insert(.emphasized) }
             if let inline, !inline.formulas.isEmpty {
-                var start = text.startIndex
-                for i in text.indices {
-                    guard let tex = inline.formulas[text[i]] else { continue }
-                    if start != i { spans.append(Span(text: String(text[start..<i]), style: style, link: run.link)) }
-                    let render = !style.contains(.code) && run.link == nil && run.imageURL == nil
-                    spans.append(Span(text: "$\(tex)$", style: style, link: run.link, math: render ? tex : nil))
-                    if render { hasInlineMath = true }
-                    start = text.index(after: i)
-                }
-                text = String(text[start...])
-            }
-            if !text.isEmpty { spans.append(Span(text: text, style: style, link: run.link)) }
+                Self.restoreMath(text, inline: inline, style: style, link: run.link, isImage: run.imageURL != nil,
+                                 header: false, spans: &spans, hasMath: &hasInlineMath)
+            } else if !text.isEmpty { spans.append(Span(text: text, style: style, link: run.link)) }
         }
     }
 
-    private mutating func parseTable(_ parsed: AttributedString, block: Block, header: Block.TableHeader) -> Bool {
+    private static func restoreMath(_ text: String, inline: InlineMath, style: InlinePresentationIntent,
+                                    link: URL?, isImage: Bool, header: Bool,
+                                    spans: inout [Span], hasMath: inout Bool) {
+        var start = text.startIndex
+        for i in text.indices {
+            guard let tex = inline.formulas[text[i]] else { continue }
+            if start != i {
+                spans.append(Span(text: String(text[start..<i]), style: style, link: link, isTableHeader: header))
+            }
+            let render = !style.contains(.code) && link == nil && !isImage
+            spans.append(Span(text: "$\(tex)$", style: style, link: link, isTableHeader: header, math: render ? tex : nil))
+            if render { hasMath = true }
+            start = text.index(after: i)
+        }
+        if start < text.endIndex {
+            spans.append(Span(text: String(text[start...]), style: style, link: link, isTableHeader: header))
+        }
+    }
+
+    private mutating func parseTable(_ parsed: AttributedString, block: Block, header: Block.TableHeader,
+                                     inline: InlineMath?) -> Bool {
         let rowCount = block.lineCount - (block.isContinuation ? 0 : 1)
         guard rowCount > 0 else { return false }
         var rows = Array(repeating: Array(repeating: [Span](), count: header.columns), count: rowCount)
         var alignments: [PresentationIntent.TableColumn.Alignment] = []
+        var hasMath = false
         for run in parsed.runs {
             guard let components = run.presentationIntent?.components, components.count >= 3,
                   case .tableCell(let column) = components[0].kind,
@@ -176,12 +207,19 @@ struct ParsedBlock: Sendable {
             guard rows.indices.contains(row) else { return false }
             var style = run.inlinePresentationIntent ?? []
             if run.imageURL != nil { style.insert(.emphasized) }
-            rows[row][column].append(Span(text: String(parsed[run.range].characters), style: style,
-                                          link: run.link, isTableHeader: !block.isContinuation && row == 0))
+            let text = String(parsed[run.range].characters)
+            let isHeader = !block.isContinuation && row == 0
+            if let inline {
+                Self.restoreMath(text, inline: inline, style: style, link: run.link, isImage: run.imageURL != nil,
+                                 header: isHeader, spans: &rows[row][column], hasMath: &hasMath)
+            } else {
+                rows[row][column].append(Span(text: text, style: style, link: run.link, isTableHeader: isHeader))
+            }
         }
         guard !alignments.isEmpty else { return false }
         tableRows = rows
         tableAlignments = alignments
+        hasInlineMath = hasMath
         return true
     }
 

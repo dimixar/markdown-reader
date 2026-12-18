@@ -511,7 +511,8 @@ final class ReaderView: NSView, NSTextViewDelegate {
         let bounds = scroll.contentView.bounds
         let first = heights.index(at: bounds.minY - margin)
         var anchor = first
-        let replacingGraphic = changed.contains(first) && (blocks[first].graphic != nil || parsed[first]?.localImage != nil)
+        let replacingGraphic = changed.contains(first) && (blocks[first].graphic != nil || parsed[first]?.localImage != nil
+            || (blocks[first].kind == .table && parsed[first]?.hasInlineMath == true))
         if replacingGraphic, bounds.minY > margin + heights.top(of: first) {
             var next = first + 1
             while next < blocks.count && margin + heights.top(of: next) < bounds.maxY {
@@ -523,6 +524,16 @@ final class ReaderView: NSView, NSTextViewDelegate {
             }
         }
         let offset = bounds.minY - heights.top(of: anchor)
+        // If one grid fills the viewport, a stable following block may not
+        // exist. Anchor the first visible row instead of the fragment top.
+        var rowAnchor: (grid: TableView, row: Int, offset: CGFloat)?
+        if anchor == first, replacingGraphic, let grid = rendered[first]?.tableView {
+            var withinRow = offset - margin
+            for (row, height) in grid.rowHeights.enumerated() {
+                if withinRow < height { rowAnchor = (grid, row, withinRow); break }
+                withinRow -= height
+            }
+        }
         let atEnd = bounds.minY > 0 && bounds.maxY >= page.frame.height - 1
         update()
         if atEnd {
@@ -530,11 +541,24 @@ final class ReaderView: NSView, NSTextViewDelegate {
             return
         }
         var y = heights.top(of: anchor) + offset
-        if first == anchor, replacingGraphic {
+        if let (grid, row, withinRow) = rowAnchor, rendered[first]?.tableView === grid,
+           grid.rowHeights.indices.contains(row) {
+            y = heights.top(of: first) + margin + grid.rowHeights.prefix(row).reduce(0, +)
+                + min(withinRow, max(0, grid.rowHeights[row] - 1))
+        } else if first == anchor, replacingGraphic {
             // If there is no other visible content, don't scroll past the new graphic.
             y = min(y, margin + heights.top(of: first + 1) - 24)
         }
         position(scrollY: y)
+    }
+
+    /// Adjacent fragments may share a drag or a focused text network. Never
+    /// change a cell storage or row height underneath an active interaction.
+    private func tableIsBusy(_ i: Int) -> Bool {
+        guard let id = blocks[i].tableHeader?.range.lowerBound else { return false }
+        return rendered.contains { index, view in
+            blocks[index].tableHeader?.range.lowerBound == id && view.tableView?.hasActiveInteraction == true
+        }
     }
 
     private func startGraphic(_ i: Int) {
@@ -558,6 +582,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
         func pending(_ i: Int) -> Bool {
             rendered[i]?.awaitingGraphic == true && rendered[i]?.hasSelection != true
                 && !graphics.hasResult(i) && parsed[i] != nil
+                && (blocks[i].kind != .table || !tableIsBusy(i))
         }
         let display = viewport.first { blocks[$0].graphic != nil && pending($0) }
         // Avoid launching a synchronous inline render immediately before a
@@ -590,17 +615,18 @@ final class ReaderView: NSView, NSTextViewDelegate {
             let retained = firstPaint ? viewport : demand
             let wanted = settling == nil ? retained : viewport
             if let i = graphics.activeIndex,
-               !retained.contains(i) || (!viewport.contains(i) && parsed[i]?.localImage != nil) {
+               !retained.contains(i) || (!viewport.contains(i) && (parsed[i]?.localImage != nil || blocks[i].kind == .table)) {
                 graphics.cancelActive()
             }
             for (i, view) in rendered {
                 let changed = blocks[i].kind == .table ? tablesChanged : textChanged
                 let recolor = appearanceChanged && (blocks[i].graphic != nil || parsed[i]?.hasInlineMath == true)
+                if recolor && view.tableView != nil { view.invalidateTableMath() }
                 // Local images are never a second offscreen cache. Keep their
                 // measured height in the index, but release the lease at once.
                 let retireImage = !viewport.contains(i) && view.graphicView != nil && blocks[i].graphic == nil
                 if !viewport.contains(i), view.awaitingGraphic, parsed[i]?.localImage != nil { graphics.discardLocal(i) }
-                if !retained.contains(i) || changed || recolor || retireImage {
+                if !retained.contains(i) || changed || (recolor && view.tableView == nil) || retireImage {
                     if !textChanged && !appearanceChanged, textViews.count < 12, let text = view.detachTextView() {
                         textViews.append(text)
                     }
@@ -628,13 +654,14 @@ final class ReaderView: NSView, NSTextViewDelegate {
                     if !viewport.contains(i), parsed[i]?.localImage != nil { return false }
                     guard let view = rendered[i] else { return true }
                     guard !view.hasSelection, parsed[i] == nil || (view.awaitingGraphic && graphics.hasResult(i)) else { return false }
+                    if view.tableView != nil, (!viewport.contains(i) && view.awaitingGraphic) || tableIsBusy(i) { return false }
                     return true
                 }.sorted { priority($0) < priority($1) }
 
                 startVisibleGraphic(in: viewport)
                 if ordered.isEmpty, graphics.activeIndex == nil, settling == nil,
                    let i = wanted.filter({ !viewport.contains($0) && rendered[$0]?.awaitingGraphic == true
-                       && parsed[$0]?.localImage == nil && rendered[$0]?.hasSelection != true
+                       && blocks[$0].kind != .table && parsed[$0]?.localImage == nil && rendered[$0]?.hasSelection != true
                        && !graphics.hasResult($0) }).min(by: { priority($0) < priority($1) }) {
                     startGraphic(i)
                 }
@@ -642,6 +669,18 @@ final class ReaderView: NSView, NSTextViewDelegate {
             if ordered.isEmpty {
                 position(scrollY: scroll.contentView.bounds.minY)
                 return
+            }
+            // A ready table already owns its laid-out native text network.
+            // Commit one current result at a time without replacing the grid,
+            // re-parsing the source, or crossing an actor/epoch boundary.
+            if let i = ordered.first, let view = rendered[i], view.tableView != nil,
+               view.awaitingGraphic, parsed[i] != nil, let result = graphics.result(i) {
+                preservingPosition(replacing: [i]) {
+                    view.finishTableMath(result)
+                    heights.measure(i, height: view.frame.height)
+                }
+                await Task.yield()
+                continue
             }
             // Dense units finish independently; never hold text behind a whole
             // batch of table layouts. Re-read demand after each worker handoff.
@@ -653,7 +692,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 let widths = block.tableHeader.flatMap { tableWidths[$0.range.lowerBound] }
                 requests.append(BlockPreparation(index: i, block: block, cached: parsed[i],
                     width: block.kind == .table ? tableWidth : columnWidth, size: fontSize,
-                    widths: widths, graphic: graphics.result(i)))
+                    widths: widths, graphic: block.kind == .table ? nil : graphics.result(i)))
                 if dense { break }
             }
             let definitions = references
@@ -673,6 +712,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 let widths = request.block.tableHeader.flatMap { tableWidths[$0.range.lowerBound] }
                 return current.contains(request.index) && widths == request.widths
                     && rendered[request.index]?.hasSelection != true
+                    && (rendered[request.index]?.tableView == nil || !tableIsBusy(request.index))
             }
             if relevant.isEmpty { continue }
             let deadline = ContinuousClock.now.advanced(by: .milliseconds(4))
@@ -704,6 +744,10 @@ final class ReaderView: NSView, NSTextViewDelegate {
         view.onExpand = { [weak self] image in self?.showPreview(image) }
         if let id = block.tableHeader?.range.lowerBound {
             view.tableView?.resizingEnabled = resizingTable == id
+            view.tableView?.onInteractionEnded = { [weak self, weak view] in
+                guard let self, let view, self.rendered[i] === view else { return }
+                self.viewportChanged()
+            }
             view.tableView?.onToggleResizing = { [weak self] enabled in self?.resizingTable = enabled ? id : nil }
             view.onTableResize = { [weak self, weak view] widths in
                 guard let self, let view, self.rendered[i] === view else { return }
@@ -722,6 +766,11 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 viewportChanged()
             }
             return
+        }
+        var ancestor = text.superview
+        while let parent = ancestor {
+            if let table = parent as? TableView { table.onInteractionEnded?(); return }
+            ancestor = parent.superview
         }
     }
 

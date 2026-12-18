@@ -136,6 +136,27 @@ final class BlockView: NSView {
 
     required init?(coder: NSCoder) { fatalError("Programmatic view") }
 
+    /// Keep a focused table and its cells alive across an appearance change.
+    /// A pending upgrade is retried once all fragments are idle.
+    func invalidateTableMath() {
+        if tableView != nil { awaitingGraphic = true }
+    }
+
+    /// Work only on a mounted, idle grid. A missed budget or unsuccessful
+    /// equation leaves its original selectable text, never a placeholder.
+    func finishTableMath(_ result: GraphicResult) {
+        guard let table = tableView, awaitingGraphic, !table.hasActiveInteraction else { return }
+        awaitingGraphic = false
+        let lease = GraphicCache.pinNative(result)
+        var images: [String: RenderedGraphic] = [:]
+        if lease != nil, case .inline(let ready) = result { images = ready }
+        guard !images.isEmpty || nativeLease != nil else { return }
+        let spacing = frame.height - table.frame.height
+        guard table.applyInlineMath(images) else { return }
+        nativeLease = images.isEmpty ? nil : lease
+        setFrameSize(NSSize(width: frame.width, height: table.frame.height + spacing))
+    }
+
     /// Synchronize a continued table without generating another resize callback.
     func setTableWidths(_ widths: [CGFloat]?) {
         guard let table = tableView else { return }

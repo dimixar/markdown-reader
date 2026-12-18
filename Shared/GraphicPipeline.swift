@@ -26,8 +26,10 @@ actor GraphicWorker {
         var graphics: [String: RenderedGraphic] = [:]
         var seen = Set<String>()
         var cost = 0
-        let limit = 12 * 1024 * 1024
-        for span in parsed.spans {
+        let table = !parsed.tableRows.isEmpty
+        let limit = (table ? 2 : 12) * 1024 * 1024
+        let spans = table ? parsed.tableRows.flatMap { $0.flatMap { $0.filter { $0.math != nil } } } : parsed.spans
+        for span in spans {
             guard !Task.isCancelled, cost < limit else { break }
             guard let tex = span.math, seen.insert(tex).inserted else { continue }
             let graphic = autoreleasepool {

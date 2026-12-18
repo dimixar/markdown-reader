@@ -5,6 +5,7 @@ import AppKit
 final class TableView: NSView {
     var onResize: (([CGFloat]?) -> Void)?
     var onToggleResizing: ((Bool) -> Void)?
+    var onInteractionEnded: (() -> Void)?
     private let grid: TableGrid
     private let scroll: TableScrollView?
     var resizingEnabled: Bool {
@@ -17,6 +18,18 @@ final class TableView: NSView {
     var widthFractions: [CGFloat] { grid.widthFractions }
     var rowHeights: [CGFloat] { grid.rowHeights }
     var minimumColumnWidth: CGFloat { grid.minimumColumnWidth }
+    var hasActiveInteraction: Bool { grid.hasActiveInteraction }
+    var renderedEquationCount: Int { grid.renderedEquationCount }
+
+    /// Called only on main after the reader has checked the entire table's
+    /// interaction state and the graphic result's current generation.
+    @discardableResult
+    func applyInlineMath(_ images: [String: RenderedGraphic]) -> Bool {
+        guard grid.applyInlineMath(images) else { return false }
+        updateHeight()
+        return true
+    }
+
     func cellFrame(row: Int, column: Int) -> NSRect { grid.cellFrame(row: row, column: column) }
     override var isFlipped: Bool { true }
 
@@ -42,6 +55,7 @@ final class TableView: NSView {
         } else {
             addSubview(grid)
         }
+        grid.onInteractionEnded = { [weak self] in self?.onInteractionEnded?() }
         grid.onToggleResizing = { [weak self] enabled in self?.onToggleResizing?(enabled) }
         grid.onResize = { [weak self] fractions in
             guard let self else { return }
@@ -379,11 +393,54 @@ private final class TableCell {
     }
 }
 
+/// Notify the reader after focus actually leaves a cell. A zero-length
+/// selection alone is not sufficient: replacing a focused editor is unsafe.
+private final class TableCellTextView: NSTextView {
+    var onInteractionEnded: (() -> Void)?
+
+    override func resignFirstResponder() -> Bool {
+        let result = super.resignFirstResponder()
+        if result { DispatchQueue.main.async { [weak self] in self?.onInteractionEnded?() } }
+        return result
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        onInteractionEnded?()
+    }
+
+    override func setSelectedRange(_ charRange: NSRange) {
+        super.setSelectedRange(charRange)
+        if charRange.length == 0 { DispatchQueue.main.async { [weak self] in self?.onInteractionEnded?() } }
+    }
+}
+
 private final class TableGrid: NSView, NSViewToolTipOwner {
     private weak var delegate: NSTextViewDelegate?
     private let resizeButton: NSButton?
     private let buttonSpace = TableLayout.buttonSpace
     var onToggleResizing: ((Bool) -> Void)?
+    var onInteractionEnded: (() -> Void)?
+    private let mathRows: [[[ParsedBlock.Span]]]?
+    private let mathAlignments: [PresentationIntent.TableColumn.Alignment]
+    private let mathFont: NSFont?
+    private var inlineImages: [String: RenderedGraphic] = [:]
+    var hasActiveInteraction: Bool {
+        if drag != nil { return true }
+        return cells.lazy.joined().contains { cell in
+            guard let text = cell.container.textView else { return false }
+            return text.selectedRange().length > 0 || text.window?.firstResponder === text
+        }
+    }
+    var renderedEquationCount: Int {
+        var count = 0
+        for cell in cells.joined() {
+            cell.storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: cell.storage.length)) { value, _, _ in
+                if let equation = value as? EquationAttachment, equation.image != nil { count += 1 }
+            }
+        }
+        return count
+    }
     var resizingEnabled = false {
         didSet {
             guard oldValue != resizingEnabled else { return }
@@ -420,6 +477,13 @@ private final class TableGrid: NSView, NSViewToolTipOwner {
     init(parsed: ParsedBlock, width: CGFloat, size: CGFloat, delegate: NSTextViewDelegate,
          widths: [CGFloat]?, usesEqualDefaults: Bool, isContinuation: Bool, prepared: PreparedTable?) {
         self.delegate = delegate
+        let columns = TableLayout.columnCount(parsed)
+        let small = parsed.hasInlineMath && parsed.tableRows.count <= 32 / columns
+        let formulaCount = small ? parsed.tableRows.lazy.flatMap { $0 }.lazy.flatMap { $0 }.filter { $0.math != nil }.count : 0
+        let eligible = small && formulaCount > 0 && formulaCount <= 8
+        mathRows = eligible ? parsed.tableRows : nil
+        mathAlignments = eligible ? parsed.tableAlignments : []
+        mathFont = eligible ? .systemFont(ofSize: size * 0.9) : nil
         let ready: PreparedTable
         let text: [[TableTextLayout]]
         if let prepared, let adopted = prepared.take(parsed, width: width, size: size, widths: widths,
@@ -466,6 +530,55 @@ private final class TableGrid: NSView, NSViewToolTipOwner {
                                       minimumWidth: minimumColumnWidth))
     }
 
+    /// Adopted TextKit networks belong exclusively to main. Change only math
+    /// cells, then publish the complete updated geometry in one synchronous turn.
+    func applyInlineMath(_ images: [String: RenderedGraphic]) -> Bool {
+        guard !hasActiveInteraction, let rows = mathRows, let font = mathFont else { return false }
+        inlineImages = images
+        for row in cells.indices {
+            for column in cells[row].indices {
+                guard rows.indices.contains(row), rows[row].indices.contains(column) else { continue }
+                let spans = rows[row][column]
+                guard spans.contains(where: { $0.math != nil }) else { continue }
+                let alignment: NSTextAlignment
+                switch mathAlignments.indices.contains(column) ? mathAlignments[column] : .left {
+                case .left: alignment = .left
+                case .center: alignment = .center
+                case .right: alignment = .right
+                @unknown default: alignment = .left
+                }
+                let cell = cells[row][column]
+                let content = TextRuns.styled(spans, font: font, alignment: alignment, paragraphSpacing: 0) { tex in
+                    guard let image = images[tex] else { return nil }
+                    return EquationAttachment(graphic: image, font: font, width: cell.frame.width)
+                }
+                cell.storage.beginEditing()
+                cell.storage.setAttributedString(content)
+                cell.storage.endEditing()
+                cell.accessibilityElement?.setAccessibilityValue(spans.map(\.text).joined())
+                cell.measure(width: cell.frame.width, minimumHeight: minimumTextHeight)
+            }
+        }
+        applyGeometry(TableLayout.position(sizes: cells.map { $0.map { $0.frame.size } }, widths: columnWidths,
+                                           minimumHeight: minimumTextHeight))
+        return true
+    }
+
+    /// Keep a rendered equation inside its cell after interactive resizing,
+    /// without replacing storage or disturbing native text selections.
+    private func resizeAttachments(in cell: TableCell, width: CGFloat) {
+        guard let font = mathFont, !inlineImages.isEmpty else { return }
+        let range = NSRange(location: 0, length: cell.storage.length)
+        cell.storage.enumerateAttribute(.attachment, in: range) { value, range, _ in
+            guard let attachment = value as? EquationAttachment else { return }
+            let resized = EquationAttachment(graphic: attachment.graphic, font: font, width: width)
+            attachment.image = resized.image
+            attachment.bounds = resized.bounds
+            cell.layout.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
+            cell.layout.invalidateDisplay(forCharacterRange: range)
+        }
+    }
+
     private func applyWidths(_ widths: [CGFloat]) {
         let changed = widths.indices.filter { column in
             !columnWidths.indices.contains(column) || abs(widths[column] - columnWidths[column]) > 0.01
@@ -475,6 +588,7 @@ private final class TableGrid: NSView, NSViewToolTipOwner {
             for column in changed {
                 let contentWidth = TableLayout.contentWidth(widths[column], row: row, column: column,
                                                             count: widths.count, hasButton: resizeButton != nil)
+                resizeAttachments(in: cells[row][column], width: contentWidth)
                 cells[row][column].measure(width: contentWidth, minimumHeight: minimumTextHeight)
             }
         }
@@ -554,15 +668,16 @@ private final class TableGrid: NSView, NSViewToolTipOwner {
 
     override func accessibilityChildren() -> [Any]? {
         var children: [Any] = []
-        for row in cells {
-            for cell in row {
+        for (rowIndex, row) in cells.enumerated() {
+            for (column, cell) in row.enumerated() {
                 if let text = cell.container.textView {
                     children.append(text)
                 } else {
                     if cell.accessibilityElement == nil {
                         let element = NSAccessibilityElement()
                         element.setAccessibilityRole(.staticText)
-                        element.setAccessibilityValue(cell.storage.string)
+                        let spans = mathRows.flatMap { $0.indices.contains(rowIndex) && $0[rowIndex].indices.contains(column) ? $0[rowIndex][column] : nil }
+                        element.setAccessibilityValue(spans?.map(\.text).joined() ?? cell.storage.string)
                         element.setAccessibilityParent(self)
                         element.setAccessibilityFrameInParentSpace(cell.frame)
                         cell.accessibilityElement = element
@@ -579,7 +694,8 @@ private final class TableGrid: NSView, NSViewToolTipOwner {
         let point = convert(event.locationInWindow, from: nil)
         guard let column = boundary(at: point) else {
             guard let cell = cells.lazy.joined().first(where: { $0.frame.contains(point) }) else { return }
-            let text = NSTextView(frame: cell.frame, textContainer: cell.container)
+            let text = TableCellTextView(frame: cell.frame, textContainer: cell.container)
+            text.onInteractionEnded = { [weak self] in self?.onInteractionEnded?() }
             text.isEditable = false
             text.isSelectable = true
             text.drawsBackground = false
@@ -616,8 +732,10 @@ private final class TableGrid: NSView, NSViewToolTipOwner {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let wasDragging = drag != nil
         drag = nil
         needsDisplay = true
+        if wasDragging { onInteractionEnded?() }
     }
 
     override func draw(_ dirtyRect: NSRect) {

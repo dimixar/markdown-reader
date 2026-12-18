@@ -8,12 +8,14 @@ struct ReaderTests {
         testHeights()
         testParsing()
         try testStructure()
+        try testInlineMath()
         testReferenceExpansionBudget()
         testTableParsing()
         _ = NSApplication.shared
         await testPreparedText()
         await testTextViewReuse()
         try await testTableLayout()
+        try await testTableMathIntegration()
         try await testViewport()
         try await testViewportScheduling()
         try await testGraphicIntegration()
@@ -21,6 +23,7 @@ struct ReaderTests {
         try await testImageIntegration()
         try await testGraphicZoom()
         testGraphicViews()
+        try await testTableMath()
         testTableInteraction()
         print("Reader tests passed")
     }

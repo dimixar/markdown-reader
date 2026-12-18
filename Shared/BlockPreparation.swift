@@ -144,6 +144,7 @@ struct BlockPreparation: Sendable {
             if result.table == nil {
                 var fallback = parsed
                 fallback.tableRows = []
+                fallback.hasInlineMath = false
                 fallback.spans = [.init(text: source.text(block))]
                 let text = PreparedText(fallback.spans, block: block, width: width, size: size)
                 return Output(request: self, parsed: fallback, textLayout: text)
