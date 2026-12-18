@@ -6,9 +6,19 @@ struct InlineMath {
     private(set) var masked: String
     private(set) var formulas: [Character: String] = [:]
 
+    // Foundation decodes numeric entities before we restore markers. Reserve
+    // U+E000...E00F (decimal 57344...57359) in literal and encoded form.
+    private static func containsMarker(_ raw: String, tableCells: Bool) -> Bool {
+        if raw.unicodeScalars.contains(where: { (0xE000..<0xE010).contains($0.value) }) { return true }
+        guard raw.utf8.contains(38), raw.contains("&#") else { return false }
+        if tableCells { return true } // Keep entity-bearing tables on their existing literal path.
+        return raw.range(of: #"&#0*573(?:4[4-9]|5[0-9]);|&#[xX]0*[eE]00[0-9a-fA-F];"#,
+                         options: .regularExpression) != nil
+    }
+
     init(_ raw: String, references: [String: String] = [:], tableCells: Bool = false) {
         masked = raw
-        guard !raw.unicodeScalars.contains(where: { (0xE000..<0xE010).contains($0.value) }) else { return }
+        let canMask = !Self.containsMarker(raw, tableCells: tableCells)
         var cursor = raw.startIndex
         var start: String.Index?
         var last = cursor
@@ -23,7 +33,7 @@ struct InlineMath {
         // If it runs out, leave the entire input untouched rather than risk
         // masking a link or doing quadratic work during viewport preparation.
         var probeBudget = 4096
-        while cursor < raw.endIndex && formulas.count < 16 {
+        while cursor < raw.endIndex {
             let i = cursor, character = raw[i]
             raw.formIndex(after: &cursor)
             if tableCells && (character == "|" || character.isNewline) {
@@ -133,11 +143,26 @@ struct InlineMath {
             if let opening = start, !raw[raw.index(before: i)].isWhitespace,
                cursor == raw.endIndex || !raw[cursor].isNumber {
                 let tex = raw[raw.index(after: opening)..<i]
-                if !tex.isEmpty && tex.utf8.count <= 1024 && (!tableCells || !tex.utf8.contains(124)) {
-                    let marker = Character(Unicode.Scalar(0xE000 + formulas.count)!)
-                    formulas[marker] = String(tex)
+                if !tex.isEmpty && (!tableCells || !tex.utf8.contains(124)) {
                     output += raw[last..<opening]
-                    output.append(marker)
+                    if canMask && formulas.count < 16 && tex.utf8.count <= 1024 {
+                        let marker = Character(Unicode.Scalar(0xE000 + formulas.count)!)
+                        formulas[marker] = String(tex)
+                        output.append(marker)
+                    } else {
+                        // No render slot: protect the literal equation from Markdown
+                        // emphasis, escapes and entities. At most one extra byte per
+                        // input byte, only within an already recognized formula.
+                        output.append("$")
+                        for scalar in tex.unicodeScalars {
+                            switch scalar.value {
+                            case 33...47, 58...64, 91...96, 123...126: output.append("\\")
+                            default: break
+                            }
+                            output.unicodeScalars.append(scalar)
+                        }
+                        output.append("$")
+                    }
                     last = cursor
                 }
                 start = nil
@@ -145,6 +170,6 @@ struct InlineMath {
                 start = cursor < raw.endIndex && !raw[cursor].isWhitespace ? i : nil
             }
         }
-        if !formulas.isEmpty { masked = output + raw[last...] }
+        if last != raw.startIndex { masked = output + raw[last...] }
     }
 }

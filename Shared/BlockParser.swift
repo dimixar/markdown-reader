@@ -88,15 +88,14 @@ struct ParsedBlock: Sendable {
             // middle of a long table. Do not display that header a second time.
             // Do not charge a synthetic continuation header against the
             // formula allowance. Keep larger grids on the plain path and
-            // leave entity-bearing sources alone (entities can alias masks).
+            // avoid collisions with markers in the synthetic header.
             let syntheticHeader = block.isContinuation ? source.text(header.range) : ""
             let rows = block.lineCount - (block.isContinuation ? 0 : 1)
             var tableMath: InlineMath?
             if rows > 0, rows <= 32 / max(1, header.columns), raw.utf8.contains(36),
-               !raw.contains("&#"), !syntheticHeader.contains("&#"),
+               !syntheticHeader.contains("&#"),
                !syntheticHeader.unicodeScalars.contains(where: { (0xE000..<0xE010).contains($0.value) }) {
-                let candidate = InlineMath(raw, references: references, tableCells: true)
-                if (1...8).contains(candidate.formulas.count) { tableMath = candidate }
+                tableMath = InlineMath(raw, references: references, tableCells: true)
             }
             let input = syntheticHeader + (tableMath?.masked ?? raw)
             // An optional opening pipe is significant to Foundation when the
@@ -163,7 +162,7 @@ struct ParsedBlock: Sendable {
     }
 
     private static func restoreMath(_ text: String, inline: InlineMath, style: InlinePresentationIntent,
-                                    link: URL?, isImage: Bool, header: Bool,
+                                    link: URL?, isImage: Bool, header: Bool, allowRendering: Bool = true,
                                     spans: inout [Span], hasMath: inout Bool) {
         var start = text.startIndex
         for i in text.indices {
@@ -171,7 +170,7 @@ struct ParsedBlock: Sendable {
             if start != i {
                 spans.append(Span(text: String(text[start..<i]), style: style, link: link, isTableHeader: header))
             }
-            let render = !style.contains(.code) && link == nil && !isImage
+            let render = allowRendering && !style.contains(.code) && link == nil && !isImage
             spans.append(Span(text: "$\(tex)$", style: style, link: link, isTableHeader: header, math: render ? tex : nil))
             if render { hasMath = true }
             start = text.index(after: i)
@@ -207,9 +206,11 @@ struct ParsedBlock: Sendable {
             if run.imageURL != nil { style.insert(.emphasized) }
             let text = String(parsed[run.range].characters)
             let isHeader = !block.isContinuation && row == 0
-            if let inline {
+            if let inline, !inline.formulas.isEmpty {
+                // Restore literal TeX even when the entire grid is over its render budget.
                 Self.restoreMath(text, inline: inline, style: style, link: run.link, isImage: run.imageURL != nil,
-                                 header: isHeader, spans: &rows[row][column], hasMath: &hasMath)
+                                 header: isHeader, allowRendering: inline.formulas.count <= 8,
+                                 spans: &rows[row][column], hasMath: &hasMath)
             } else {
                 rows[row][column].append(Span(text: text, style: style, link: run.link, isTableHeader: isHeader))
             }

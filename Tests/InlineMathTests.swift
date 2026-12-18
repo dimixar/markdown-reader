@@ -59,10 +59,31 @@ func testInlineMath() throws {
 
     let pua = parse("# \u{E000} $x$", kind: .heading(1))
     precondition(math(pua).isEmpty && text(pua).contains("\u{E000} $x$"))
+    let entity = parse(#"&#xE000; &#57344; [$a$](doc.md) $a*b*c$"#, kind: .paragraph)
+    precondition(math(entity).isEmpty && text(entity) == "\u{E000} \u{E000} $a$ $a*b*c$")
+    precondition(entity.spans.contains { $0.text == "$a$" && $0.link?.relativeString == "doc.md" })
+    for alias in ["&#X0e00F;", "&#057359;", "&#xe001;", "&#57350;"] {
+        precondition(InlineMath(alias + " $x$").formulas.isEmpty, alias)
+    }
+    let safeEntities = parse("&#169; &#57343; &#xE010; $x$", kind: .paragraph)
+    precondition(math(safeEntities) == ["x"])
     let limits = parse("# " + (0..<17).map { "$x\($0)$" }.joined(separator: " "), kind: .heading(1))
     precondition(math(limits).count == 16 && text(limits).hasSuffix("$x16$"))
     let tooLong = parse("# $" + String(repeating: "a", count: 1025) + "$", kind: .heading(1))
     precondition(math(tooLong).isEmpty && text(tooLong).contains(String(repeating: "a", count: 1025)))
+    let full = String(repeating: "$x$ ", count: 16)
+    let overflow = parse(full + #"$a*b*c$ $\{x\}$ **bold** `$code$` [link](https://example.org/$tag$)"#, kind: .paragraph)
+    precondition(math(overflow) == Array(repeating: "x", count: 16))
+    precondition(text(overflow) == full + #"$a*b*c$ $\{x\}$ bold $code$ link"#)
+    precondition(overflow.spans.contains { $0.style.contains(.stronglyEmphasized) && $0.text == "bold" })
+    precondition(overflow.spans.contains { $0.style.contains(.code) && $0.text == "$code$" })
+    precondition(overflow.spans.contains { $0.link?.absoluteString == "https://example.org/$tag$" })
+    let oversized = "$" + String(repeating: "x", count: 1015) + #"a*b*c\{x\}$"#
+    let mixed = parse(oversized + " $y$", kind: .paragraph)
+    precondition(text(mixed) == oversized + " $y$" && math(mixed) == ["y"])
+    let dense = full + String(repeating: "$*a*$ ", count: 650)
+    let masked = InlineMath(dense)
+    precondition(masked.formulas.count == 16 && masked.masked.utf8.count <= 2 * dense.utf8.count)
     // Once speculative scanning reaches its shared budget, even formulas
     // found earlier in this fragment must be returned literally.
     let adversarial = "$ok$ $[<" + String(repeating: "a", count: 2100) + "]"

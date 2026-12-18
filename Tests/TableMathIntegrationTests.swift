@@ -20,6 +20,15 @@ private func testTableFormulaParsing() {
     precondition(spans.contains { $0.text == "label" && $0.link?.host == "example.org" })
     precondition(spans.contains { $0.text == "$code$" && $0.style.contains(.code) })
     precondition(spans.contains { $0.math == "x<y" && $0.style.contains(.stronglyEmphasized) })
+    let first = #"$\{x\}$"# + String(repeating: " $x$", count: 7)
+    let overflow = parse(header + "| \(first) | $a*b*c$ **bold** |")
+    precondition(!overflow.hasInlineMath && overflow.tableRows.count == 2)
+    precondition(overflow.tableRows[1][0].map(\.text).joined() == first)
+    precondition(overflow.tableRows[1][1].map(\.text).joined() == "$a*b*c$ bold")
+    precondition(overflow.tableRows[1][1].contains { $0.style.contains(.stronglyEmphasized) })
+    let oversized = "$" + String(repeating: "x", count: 1020) + "a*b*c$"
+    let literalCell = parse(header + "| \(oversized) | B |")
+    precondition(!literalCell.hasInlineMath && literalCell.tableRows[1][0].map(\.text).joined() == oversized)
     for input in ["| &#xE000; | $x$ |", "| \u{E000} | $x$ |", "| " + String(repeating: "$x$ ", count: 9) + " | B |",
                   "| $x$ | B |\n" + String(repeating: "| A | B |\n", count: 15)] {
         let literal = parse(header + input)
