@@ -370,7 +370,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
 
     private func showPreview(_ graphic: RenderedGraphic) {
         guard preview == nil else { return }
-        let overlay = GraphicPreview(frame: bounds, graphic: graphic)
+        let overlay = GraphicPreview(frame: bounds, graphic: graphic, allowsResolutionUpgrade: host == .application)
         overlay.autoresizingMask = [.width, .height]
         overlay.onClose = { [weak self] in self?.closePreview() }
         previousResponder = window?.firstResponder
@@ -383,6 +383,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
     private func closePreview() {
         guard let preview else { return }
         self.preview = nil
+        preview.cancelResolutionUpgrade()
         preview.removeFromSuperview()
         scroll.setAccessibilityHidden(false)
         if let view = previousResponder as? NSView, view.window === window {

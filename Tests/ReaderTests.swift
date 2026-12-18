@@ -19,6 +19,7 @@ struct ReaderTests {
         try await testGraphicIntegration()
         try await testLocalImages(URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
         try await testImageIntegration()
+        try await testGraphicZoom()
         testGraphicViews()
         testTableInteraction()
         print("Reader tests passed")

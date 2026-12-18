@@ -5,12 +5,41 @@ private enum GraphicChrome {
     static let buttonSize: CGFloat = 28
     static let toolbarHeight = buttonSize + inset * 2
 
-    @MainActor static func button(symbol: String, label: String) -> NSButton {
+    /// Keep the native button and tint without paying the first system-symbol
+    /// lookup on the main thread as the first visible graphic arrives.
+    @MainActor static let expandIcon: NSImage = {
+        let image = NSImage(size: NSSize(width: 16, height: 15), flipped: true, drawingHandler: drawExpandIcon)
+        image.isTemplate = true
+        return image
+    }()
+
+    private static func drawExpandIcon(_ rect: NSRect) -> Bool {
+        guard let context = NSGraphicsContext.current?.cgContext else { return false }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setStrokeColor(gray: 0, alpha: 1)
+        context.setLineWidth(1.25)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        for direction in [CGFloat(-1), 1] {
+            let tip = NSPoint(x: rect.midX + 5.5 * direction, y: rect.midY + 5.5 * direction)
+            let inner = NSPoint(x: rect.midX + direction, y: rect.midY + direction)
+            context.move(to: NSPoint(x: inner.x, y: tip.y))
+            context.addLine(to: tip)
+            context.addLine(to: NSPoint(x: tip.x, y: inner.y))
+            context.move(to: tip)
+            context.addLine(to: inner)
+        }
+        context.strokePath()
+        return true
+    }
+
+    @MainActor static func button(image: NSImage?, label: String) -> NSButton {
         let button = NSButton()
         button.setButtonType(.momentaryPushIn)
         button.isBordered = false
         button.imagePosition = .imageOnly
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        button.image = image
         button.contentTintColor = .secondaryLabelColor
         button.toolTip = label
         button.setAccessibilityLabel(label)
@@ -94,7 +123,7 @@ final class GraphicView: NSView {
         setAccessibilityRole(.group)
         setAccessibilityLabel(graphic?.label ?? "Rendering graphic")
         if graphic != nil {
-            let expand = GraphicChrome.button(symbol: "arrow.up.left.and.arrow.down.right", label: "Expand graphic")
+            let expand = GraphicChrome.button(image: GraphicChrome.expandIcon, label: "Expand graphic")
             expand.target = self
             expand.action = #selector(expandGraphic)
             expand.frame = GraphicChrome.buttonFrame(in: panelRect)
@@ -126,10 +155,52 @@ final class GraphicView: NSView {
     }
 }
 
+/// Keep one high-resolution result in flight until the MainActor admits or discards it.
+/// While busy, keep only the latest pending preview, never a queue of zoom jobs.
+@MainActor private final class GraphicUpgradeLane {
+    static let shared = GraphicUpgradeLane()
+    private var isBusy = false
+    private var pending: (owner: UUID, start: @MainActor () -> Void, superseded: @MainActor () -> Void)?
+
+    func submit(owner: UUID, start: @escaping @MainActor () -> Void, superseded: @escaping @MainActor () -> Void) {
+        if isBusy {
+            let displaced = pending
+            pending = (owner, start, superseded)
+            displaced?.superseded()
+        } else {
+            isBusy = true
+            start()
+        }
+    }
+
+    func cancelPending(owner: UUID) {
+        if pending?.owner == owner { pending = nil }
+    }
+
+    func finish() {
+        let next = pending
+        pending = nil
+        if let next { next.start() } else { isBusy = false }
+    }
+}
+
 final class GraphicPreview: NSView {
+    typealias UpgradeRenderer = @Sendable (GraphicUpgradeRequest) async -> RenderedGraphic?
+
     var onClose: (() -> Void)?
     private let graphic: RenderedGraphic
     private let closeButton: NSButton
+    private let resolutionRecipe: GraphicRecipe?
+    private let resolutionDebounce: Duration
+    private let renderResolution: UpgradeRenderer
+    private let overlayID = UUID()
+    private var resolutionClosed = false
+    private var demandSerial: UInt64 = 0
+    private var requestedPixels: GraphicRasterSize?
+    private var retryOnGesture = false
+    private var debounceTask: Task<Void, Never>?
+    private var resolutionTask: Task<Void, Never>?
+    private var upgradeKey: GraphicUpgradeKey?
     private var zoomFactor: CGFloat = 1
     private var pan = NSPoint.zero
     private var dragLocation: NSPoint?
@@ -145,9 +216,14 @@ final class GraphicPreview: NSView {
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    init(frame: NSRect, graphic: RenderedGraphic) {
+    init(frame: NSRect, graphic: RenderedGraphic, allowsResolutionUpgrade: Bool = false,
+         resolutionDebounce: Duration = .milliseconds(150), renderResolution: UpgradeRenderer? = nil) {
         self.graphic = graphic
-        closeButton = GraphicChrome.button(symbol: "xmark", label: "Close preview")
+        resolutionRecipe = allowsResolutionUpgrade ? graphic.recipe : nil
+        self.resolutionDebounce = resolutionDebounce
+        self.renderResolution = renderResolution ?? { await Self.renderNativeUpgrade($0) }
+        closeButton = GraphicChrome.button(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: nil),
+                                          label: "Close preview")
         super.init(frame: frame)
         clipsToBounds = true
         setAccessibilityElement(true)
@@ -164,12 +240,46 @@ final class GraphicPreview: NSView {
 
     required init?(coder: NSCoder) { fatalError("Programmatic view") }
 
+    nonisolated private static func renderNativeUpgrade(_ request: GraphicUpgradeRequest) async -> RenderedGraphic? {
+        await GraphicWorker.shared.renderUpgrade(request)
+    }
+
     override func layout() {
         super.layout()
         closeButton.frame = GraphicChrome.buttonFrame(in: bounds)
         updateImageFrame()
+        updateResolutionDemand()
         window?.invalidateCursorRects(for: self)
     }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if window !== newWindow { clearResolutionUpgrade() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateResolutionDemand()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateResolutionDemand()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if resolutionRecipe?.dark == isDark { updateResolutionDemand() }
+        else { clearResolutionUpgrade() }
+    }
+
+    private var isDark: Bool { effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+
+    private var cachedUpgrade: RenderedGraphic? {
+        upgradeKey.flatMap { GraphicCache.shared.cachedUpgrade(for: $0) }
+    }
+
+    var displayedRasterSize: GraphicRasterSize { cachedUpgrade?.rasterSize ?? graphic.rasterSize }
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.textBackgroundColor.setFill()
@@ -177,7 +287,7 @@ final class GraphicPreview: NSView {
         guard imageFrame.intersects(dirtyRect), viewport.intersects(dirtyRect) else { return }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: viewport).addClip()
-        drawGraphic(graphic.image, in: imageFrame)
+        drawGraphic(cachedUpgrade?.image ?? graphic.image, in: imageFrame)
         NSGraphicsContext.restoreGraphicsState()
     }
 
@@ -204,10 +314,110 @@ final class GraphicPreview: NSView {
         }
     }
 
+    private func cancelResolutionDemand() {
+        demandSerial &+= 1
+        retryOnGesture = false
+        debounceTask?.cancel()
+        debounceTask = nil
+        resolutionTask?.cancel()
+        resolutionTask = nil
+        GraphicUpgradeLane.shared.cancelPending(owner: overlayID)
+    }
+
+    private func removeCachedUpgrade() {
+        guard let upgradeKey else { return }
+        GraphicCache.shared.removeUpgrade(for: upgradeKey)
+        self.upgradeKey = nil
+        needsDisplay = true
+    }
+
+    private func clearResolutionUpgrade() {
+        guard resolutionRecipe != nil else { return }
+        cancelResolutionDemand()
+        requestedPixels = nil
+        removeCachedUpgrade()
+    }
+
+    func cancelResolutionUpgrade() {
+        resolutionClosed = true
+        clearResolutionUpgrade()
+    }
+
+    private func updateResolutionDemand(debounceAgain: Bool = false) {
+        guard let recipe = resolutionRecipe, !resolutionClosed, let window, recipe.dark == isDark else { return }
+        let target = GraphicRasterSize.previewTarget(logicalSize: graphic.size, displayedSize: imageFrame.size,
+                                                      backingScale: window.backingScaleFactor, baseline: graphic.rasterSize)
+        // Delay sleeping work when the gesture continues within one bucket. Only a new
+        // gesture can retry work displaced by another preview, cache eviction or memory pressure.
+        let current = cachedUpgrade
+        let lostUpgrade = upgradeKey != nil && current == nil
+        let retry = resolutionTask == nil && (retryOnGesture || lostUpgrade)
+        guard target != requestedPixels || (debounceAgain && (debounceTask != nil || retry)) else { return }
+        cancelResolutionDemand()
+        requestedPixels = target
+        guard let target else { removeCachedUpgrade(); return }
+        if lostUpgrade { upgradeKey = nil }
+        if let current, !target.improves(on: current.rasterSize) { return }
+
+        let serial = demandSerial
+        let epoch = GraphicCache.shared.pressureEpoch
+        let delay = resolutionDebounce
+        debounceTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, self.demandSerial == serial else { return }
+            self.debounceTask = nil
+            guard self.admitsResolutionDemand(serial: serial, epoch: epoch) else { return }
+            let lane = GraphicUpgradeLane.shared
+            lane.submit(owner: self.overlayID, start: { [weak self] in
+                guard let self, self.admitsResolutionDemand(serial: serial, epoch: epoch) else {
+                    lane.finish()
+                    return
+                }
+                self.startResolutionUpgrade(recipe: recipe, target: target, serial: serial, epoch: epoch)
+            }, superseded: { [weak self] in
+                guard let self, self.demandSerial == serial else { return }
+                self.retryOnGesture = true
+            })
+        }
+    }
+
+    private func admitsResolutionDemand(serial: UInt64, epoch: UInt64) -> Bool {
+        guard demandSerial == serial else { return false }
+        guard GraphicCache.shared.pressureEpoch == epoch else {
+            retryOnGesture = true
+            return false
+        }
+        return true
+    }
+
+    private func startResolutionUpgrade(recipe: GraphicRecipe, target: GraphicRasterSize, serial: UInt64, epoch: UInt64) {
+        let request = GraphicUpgradeRequest(recipe: recipe, logicalSize: graphic.size, target: target)
+        let render = renderResolution
+        let key = GraphicUpgradeKey(overlay: overlayID, target: target)
+        resolutionTask = Task(priority: .utility) { [weak self] in
+            defer { GraphicUpgradeLane.shared.finish() }
+            guard !Task.isCancelled else { return }
+            guard self?.admitsResolutionDemand(serial: serial, epoch: epoch) == true else {
+                if self?.demandSerial == serial { self?.resolutionTask = nil }
+                return
+            }
+            let result = await render(request)
+            guard !Task.isCancelled, let self, self.demandSerial == serial else { return }
+            self.resolutionTask = nil
+            guard self.admitsResolutionDemand(serial: serial, epoch: epoch),
+                  let result, result.size == request.logicalSize, result.rasterSize == target,
+                  GraphicCache.shared.cacheUpgrade(result, for: key) else { return }
+            if self.upgradeKey != key { self.removeCachedUpgrade() }
+            self.upgradeKey = key
+            self.needsDisplay = true
+        }
+    }
+
     func fit() {
         zoomFactor = 1
         pan = .zero
         updateImageFrame()
+        updateResolutionDemand()
     }
 
     // Shared by wheel and pinch. Keep the image point at the pointer fixed
@@ -215,7 +425,10 @@ final class GraphicPreview: NSView {
     func zoom(by factor: CGFloat, anchoredAt point: NSPoint) {
         guard factor.isFinite, factor > 0, point.x.isFinite, point.y.isFinite, !viewport.isEmpty else { return }
         let next = min(8, max(0.25, zoomFactor * factor))
-        guard next != zoomFactor else { return }
+        guard next != zoomFactor else {
+            if factor != 1 { updateResolutionDemand(debounceAgain: true) }
+            return
+        }
         let ratio = next / zoomFactor
         let x = min(viewport.maxX, max(viewport.minX, point.x)) - viewport.midX
         let y = min(viewport.maxY, max(viewport.minY, point.y)) - viewport.midY
@@ -223,6 +436,7 @@ final class GraphicPreview: NSView {
         pan.y = y - (y - pan.y) * ratio
         zoomFactor = next
         updateImageFrame()
+        updateResolutionDemand(debounceAgain: true)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -267,5 +481,8 @@ final class GraphicPreview: NSView {
 
     override func cancelOperation(_ sender: Any?) { closePreview() }
 
-    @objc private func closePreview() { onClose?() }
+    @objc private func closePreview() {
+        cancelResolutionUpgrade()
+        onClose?()
+    }
 }

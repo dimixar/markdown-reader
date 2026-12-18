@@ -102,6 +102,7 @@ final class GraphicCache {
 
     private enum Key: Hashable {
         case base(UUID, Int)
+        case upgrade(GraphicUpgradeKey)
         case local(LocalImageCacheKey)
 
         var isLocal: Bool { if case .local = self { return true }; return false }
@@ -109,11 +110,12 @@ final class GraphicCache {
 
     private enum Value {
         case base(GraphicResult)
+        case upgrade(RenderedGraphic)
         case local(LocalImageBitmap)
 
         var images: [CGImage] {
             switch self {
-            case .base(.display(let graphic)): return [graphic.image]
+            case .base(.display(let graphic)), .upgrade(let graphic): return [graphic.image]
             case .base(.inline(let graphics)): return graphics.values.map(\.image)
             case .base: return []
             case .local(let bitmap): return [bitmap.image]
@@ -196,6 +198,18 @@ final class GraphicCache {
             if case .base(let owner, _) = key, owner == namespace { remove(key) }
         }
     }
+
+    func cachedUpgrade(for key: GraphicUpgradeKey) -> RenderedGraphic? {
+        if case .upgrade(let graphic) = lookup(.upgrade(key)) { return graphic }
+        return nil
+    }
+
+    @discardableResult
+    func cacheUpgrade(_ graphic: RenderedGraphic, for key: GraphicUpgradeKey) -> Bool {
+        insert(.upgrade(graphic), for: .upgrade(key))
+    }
+
+    func removeUpgrade(for key: GraphicUpgradeKey) { remove(.upgrade(key)) }
 
     func recordLocalHost(_ namespace: UUID) { localHosts.insert(namespace) }
 

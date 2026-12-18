@@ -5,6 +5,41 @@ private final class GraphicScrollProbe: NSView {
     override func scrollWheel(with event: NSEvent) { leakedWheels += 1 }
 }
 
+/// Check the actual vector mask at both backing scales.
+@MainActor func testTemplateIcon(_ button: NSButton, check: ((Int, Int) -> Bool) -> Void) {
+    let image = button.image!
+    precondition(image.isTemplate && button.contentTintColor == .secondaryLabelColor)
+    for scale in [1, 2] {
+        let width = Int(image.size.width) * scale, height = Int(image.size.height) * scale
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        image.draw(in: NSRect(origin: .zero, size: image.size), from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        let rgba = context.data!.assumingMemoryBound(to: UInt8.self)
+        func ink(_ x: Int, _ y: Int) -> Bool {
+            for dy in 0..<scale {
+                let offset = (y * scale + dy) * width + x * scale
+                for dx in 0..<scale where rgba[(offset + dx) * 4 + 3] > 80 { return true }
+            }
+            return false
+        }
+        check(ink)
+    }
+}
+
+@MainActor private func testExpandIcon(_ button: NSButton) {
+    precondition(button.frame.size == NSSize(width: 28, height: 28))
+    testTemplateIcon(button) { ink in
+        precondition(ink(2, 2) && ink(6, 2) && ink(2, 6))
+        precondition(ink(13, 12) && ink(9, 12) && ink(13, 8))
+        precondition(!ink(0, 0) && !ink(7, 7) && !ink(2, 12) && !ink(13, 2))
+    }
+}
+
 @MainActor
 func testGraphicViews() {
     let context = CGContext(data: nil, width: 96, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
@@ -24,6 +59,7 @@ func testGraphicViews() {
     let expand = inline.subviews.compactMap { $0 as? NSButton }.first!
     precondition(expand.image != nil && expand.imagePosition == .imageOnly && !expand.isHidden)
     precondition(expand.toolTip == "Expand graphic" && expand.accessibilityLabel() == "Expand graphic")
+    testExpandIcon(expand)
     precondition(inline.accessibilityLabel() == math.label)
     precondition(inline.imageFrame.size == math.size && inline.imageFrame.midX == inline.bounds.midX)
     precondition(!expand.frame.intersects(inline.imageFrame) && inline.frame.height < 65)

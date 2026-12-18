@@ -9,9 +9,9 @@ enum GraphicResult: Sendable {
     case source
 }
 
-/// One isolated worker across windows. A synchronous library cannot be stopped
-/// mid-call: keep its slot occupied until it returns, then discard stale work.
-private actor GraphicWorker {
+/// One isolated native worker across windows. The zoom renderer also uses this
+/// actor, so there is never a second active SwiftMath/Mermaid invocation.
+actor GraphicWorker {
     static let shared = GraphicWorker()
 
     func prepare(_ parsed: ParsedBlock, kind: GraphicKind?, width: CGFloat, size: CGFloat,
