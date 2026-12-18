@@ -24,7 +24,7 @@ The app and the sandboxed preview extension instantiate the same `ReaderView`. T
 flowchart TD
     A[App window] --> R[ReaderView]
     Q[Quick Look] --> R
-    R --> S[Read UTF-8 bytes]
+    R --> S[Read bounded file ranges]
     S --> P[Scan first blocks]
     P --> I[Index remaining blocks and links]
     P --> V[Choose visible blocks and neighbors]
@@ -37,7 +37,7 @@ flowchart TD
 
 ### Index and seek
 
-[MarkdownSource](../Shared/MarkdownSource.swift) holds the full byte buffer. The scanner records ranges, headings and reference definitions. [ReaderView](../Shared/ReaderView.swift) starts with at most 96 block descriptors, then continues scanning on a lower-priority task. The first viewport doesn't wait for the full index. When the index arrives, the reader keeps measurements from the initial range and retries pending heading jumps.
+The file-backed scanner in [MarkdownSource](../Shared/MarkdownSource.swift) reads bounded ranges on demand and records block ranges, headings and reference definitions, subject to index and metadata limits. [ReaderView](../Shared/ReaderView.swift) starts with at most 96 block descriptors, then continues scanning on a lower-priority task. The first viewport doesn't wait for the full index. When the index arrives, the reader keeps measurements from the initial range and retries pending heading jumps. If the file changes or becomes unreadable, the reader invalidates the source rather than mixing generations.
 
 [BlockLayout](../Shared/BlockLayout.swift) stores estimated and measured heights in a Fenwick tree. The top of block *k* is the sum of all earlier heights. The tree lets the reader find a block by vertical offset or update a height in logarithmic time. The visible range includes at least one adjacent block on each available side, plus a 35% viewport buffer and up to one more viewport in the direction of travel.
 
@@ -47,7 +47,7 @@ flowchart TD
 
 [BlockPreparation](../Shared/BlockPreparation.swift) prepares ordinary fragments in batches of up to eight, with code and tables handled individually. Detached TextKit stacks measure code and table cells before the main thread adopts them. [TableView](../Shared/TableView.swift) draws cells directly and creates a selectable text view on demand. Column proportions are keyed by the original header offset, not the lifetime of a particular view.
 
-[GraphicPipeline](../Shared/GraphicPipeline.swift) schedules graphics on a serial worker shared by readers in the same process. [GraphicRenderer](../Shared/GraphicRenderer.swift) finishes drawing into a bitmap before returning to AppKit. Each reader caches up to 48 results with a 48 MiB pixel budget. Changing the text column width, font size or appearance invalidates the cache.
+[GraphicPipeline](../Shared/GraphicPipeline.swift) schedules native graphics on a serial worker shared by readers in the same process. Local image validation and decoding are also performed off the main thread; AppKit view updates and adoption happen on main. [GraphicRenderer](../Shared/GraphicRenderer.swift) finishes drawing into a bitmap before returning it. The adaptive shared bitmap cache has a 128 MiB combined budget, including a 48 MiB native subset. Separate live bitmap pins have their own bounds of 48 MiB native and 32 MiB local; those pins and temporary renders are not covered by the cache budget, so it is not a total-memory ceiling. App-only native preview upgrades are bounded by 4,096 pixels per side and 4 million pixels; Quick Look and local images retain the base raster.
 
 A worker may finish after a scroll, resize or reload. The reader rechecks the current demand before installing results. It captures the scroll anchor **when applying the change**, not when starting work. If the top cuts through a placeholder that is about to shrink, a stable visible block below it can anchor the page instead.
 

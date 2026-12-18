@@ -61,7 +61,7 @@ flowchart LR
 ```
 ````
 
-Use single dollar signs for inline math in a paragraph. For a display equation, put `$$` delimiters on their own lines or use a `math` or `latex` code fence.
+Use single dollar signs for single-line inline math in paragraphs, headings, lists, quotes and callouts. Each eligible table fragment can render up to eight formulas in at most 32 cells, within a 2 MiB rendering budget; otherwise formulas remain text. Inline math is not rendered inside links, images or inline code, or in front matter or code blocks. Escaped dollars stay literal; oversized or excess formulas remain text. For a display equation, put `$$` delimiters on their own lines or use a `math` or `latex` code fence.
 
 ```markdown
 For a right triangle with legs $a$ and $b$, the hypotenuse is:
@@ -80,12 +80,14 @@ Click the **diagonal arrows** in the upper-right corner of a diagram or display 
 | Double-click | Fit and center the graphic |
 | **Esc** or **×** | Return to your reading position |
 
-The graphic is a rendered image, so fine details may soften at high zoom. Diagram links aren't interactive. The renderer does not execute scripts or invoke a TeX installation.
+Zoom ranges from 0.25× to 8× the fit size. In the app, native diagrams and equations can be rerendered at higher resolution after zooming, subject to a 4,096-pixel side and 4-million-pixel cap. Fine details may still soften at high zoom; local images and Quick Look use the original preview raster. Diagram links aren't interactive. The renderer does not execute scripts or invoke a TeX installation.
 
 ## Supported Markdown
 
-- **Text:** UTF-8 documents with headings, paragraphs, emphasis, inline code, ordinary lists, block quotes, fenced code, simple pipe tables and inline or reference links. Complex nesting and footnotes may differ from GitHub. Raw HTML is not rendered as a web page. Embedded images appear as text.
-- **Selection:** Select within a rendered fragment or a single table cell. Very long paragraphs can split across fragments, interrupting inline formatting. The reader doesn't watch for changes on disk; use **⌘R**.
+- **Text:** UTF-8 documents with headings, paragraphs, emphasis, inline code, ordinary lists, block quotes, fenced code, simple pipe tables and inline or reference links. Common GitHub quote callouts (NOTE, TIP, IMPORTANT, WARNING and CAUTION) are recognized on their own first line. Initial `---` front matter is shown literally when its first nonblank line starts with a simple unindented `key: value` mapping (key characters are ASCII letters, digits, `_` or `-`) and a closing `---` appears within 4 KiB and 64 lines after the opener; otherwise it is treated as Markdown. Complex nesting and footnotes may differ from GitHub. Raw HTML is not rendered as a web page.
+- **Code:** Explicitly tagged, complete, single-fragment ordinary fences can be highlighted for Swift, Python, JavaScript, TypeScript, JSON, Bash, C and C++. Highlighting is limited to 40 lines and 4,096 bytes; unsupported or complex input falls back to plain text. **Copy Code** copies the entire raw body across continued fragments, including its trailing newline. It is disabled while incomplete, when metadata is unavailable or above 8 MiB; malformed UTF-8 is rejected on click.
+- **Selection and files:** Select within a rendered fragment or a single table cell. Very long paragraphs can split across fragments, interrupting inline formatting. The reader reads a bounded prefix and later ranges on demand; index and metadata caps can limit preview or navigation. If the file changes or becomes unreadable during reading, reopen it; use **⌘R** to reload after editing.
+- **Local images:** The app renders standalone PNG and JPEG image references using paths relative to the document folder (including subfolders). Absolute paths, parent traversal, symlinks, remote URLs and unsupported or unsafe files are not loaded; they remain text. Files are limited to 16 MiB, 8,192 pixels per side and 20 million source pixels, with additional decoder limits. Quick Look leaves images as text.
 - **Graphics:** Native Mermaid and math support is a subset of Mermaid.js and LaTeX. Unsupported or oversized blocks can appear as source. Use a complete fence and keep diagrams within 32 KiB and 256 lines, and display equations within 8 KiB and 128 lines. Additional complexity and image-size limits apply.
 
 [Back to the overview](../README.md)

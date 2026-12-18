@@ -37,7 +37,7 @@ The local package is ad-hoc signed, **not notarized**. Packaging checks the buil
 | [Tables](Examples/Tables.md) | Click **↔** in the header, then drag a divider. Each cell wraps independently. Double-click a divider to reset. |
 | [Rendering architecture](docs/development.md#how-a-document-reaches-the-screen) | Follow the document from its source bytes to the visible page in a Mermaid diagram. |
 
-Use **⌘+** and **⌘−** to change text size, **⌘0** to reset, **⇧⌘T** to widen tables independently of the text column and **⌘R** to reload from disk.
+Use **⌘+** and **⌘−** to change text size, **⌘0** to reset, **⇧⌘T** to widen tables independently of the text column and **⌘R** to reload from disk. Use **Copy Code** beside an ordinary fenced code block to copy its entire source body, including its trailing newline. Copy is unavailable until the complete block is available, or if it exceeds 8 MiB or cannot be indexed; malformed UTF-8 is rejected when copied.
 
 ## File associations
 
@@ -45,9 +45,11 @@ Choose **Markdown Reader → Make Default Markdown Reader…** for `.md` and `.m
 
 ## Streaming
 
-The reader loads the file's bytes once, then lays out the visible area and a buffer on either side. A background scan indexes headings and reference links so you can jump across a long document without typesetting every page. Diagrams and equations render separately; placeholders reserve space while you read.
+The reader opens a bounded prefix first, then reads file ranges on demand and lays out the visible area with a buffer on either side. A background scan builds a bounded index of blocks, headings and reference links, so you can jump across a long document without typesetting every page. Ordinary content is split into bounded fragments; diagrams and equations render separately with placeholders while you read.
 
-This limits the amount of live layout, **not** total memory: the source and index still grow with the document. The reader supports a practical subset of Markdown, Mermaid and LaTeX math. It doesn't edit files, run embedded HTML or load embedded images. See [syntax and limits](docs/reading.md#supported-markdown).
+These limits do not guarantee constant total memory. Index caps can stop rich preview or omit metadata in exceptionally large documents; if the source changes while being read, reopen or reload it. The reader supports a practical subset of Markdown, Mermaid and LaTeX math, not full GitHub Flavored Markdown. It recognizes common GitHub-style quote callouts and displays bounded initial front matter literally. Inline math also works in headings, lists, quotes, callouts and bounded small tables, but not inside links, images or inline code. Explicitly tagged, complete ordinary code fences can receive syntax highlighting for Swift, Python, JavaScript, TypeScript, JSON, Bash, C and C++; unsupported or complex cases remain plain text.
+
+In the app, standalone local PNG and JPEG images can render from safe document-relative paths; unsupported images remain text. Quick Look does not load local images. The reader doesn't edit files or run embedded HTML. See [syntax and limits](docs/reading.md#supported-markdown).
 
 ## Tests
 
