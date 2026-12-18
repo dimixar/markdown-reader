@@ -72,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let existing = readers.first(where: { $0.documentURL == url }) {
             existing.showWindow(nil)
             existing.window?.makeKeyAndOrderFront(nil)
-            existing.navigate(to: fragment)
+            existing.reopen(fragment: fragment)
             return
         }
         let controller = ReaderWindowController(url: url)

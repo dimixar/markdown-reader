@@ -9,7 +9,7 @@ func testViewportScheduling() async throws {
         try? FileManager.default.removeItem(at: url)
         try? FileManager.default.removeItem(at: replacement)
     }
-    let reader = ReaderView(frame: NSRect(x: 0, y: 0, width: 820, height: 600))
+    let reader = ReaderView(frame: NSRect(x: 0, y: 0, width: 820, height: 600), host: .application)
     defer { reader.cancel() }
     let scroll = reader.subviews.first as! NSScrollView
     let page = scroll.documentView!
@@ -19,6 +19,12 @@ func testViewportScheduling() async throws {
     }
     func visible(_ value: String) -> Bool {
         page.subviews.contains { $0.frame.intersects(viewport) && ($0.subviews.first as? NSTextView)?.string == value }
+    }
+    // Record exactly what an explicit open would ask the window to reload.
+    func reopen(_ fragment: String? = nil) -> [String?] {
+        var retries: [String?] = []
+        reader.reopen(fragment: fragment) { retries.append($0) }
+        return retries
     }
     func covered() -> Bool {
         var y = max(32, viewport.minY)
@@ -59,6 +65,7 @@ func testViewportScheduling() async throws {
     try Data((title + blanks + prose).utf8).write(to: url)
     try await reader.load(url)
     precondition(visible("Boundary") && !reader.isIndexComplete && message?.contains("Looking") == true)
+    precondition(reopen().isEmpty, "An incomplete index isn't a failed document")
     let initialTop = scroll.frame.maxY
     try await waitFor { reader.isIndexComplete && covered() && message == nil }
     precondition(visible("Boundary") && scroll.frame.maxY == initialTop && viewport.minY == 0)
@@ -99,17 +106,63 @@ func testViewportScheduling() async throws {
     try writer.close()
     reader.jump(to: "middle")
     try await waitFor { message != nil }
-    precondition(!reader.isIndexComplete && page.subviews.isEmpty)
+    precondition(!reader.isIndexComplete && page.subviews.isEmpty && message?.contains("⌘R") == true)
+
+    // Restore the file. The retry target is outside the opening prefix and
+    // differs from the jump that failed. Healthy duplicates never reload.
+    try Data(document.utf8).write(to: url)
+    let retries = reopen("end")
+    precondition(retries == ["end"])
+    try await reader.load(url)
+    reader.jump(to: retries[0]!)
+    try await waitFor { reader.isIndexComplete && visible("End") && covered() }
+    precondition(message == nil && reopen().isEmpty && visible("End"))
+    let navigation = reopen("middle")
+    precondition(navigation.isEmpty)
+    try await waitFor { visible("Middle") && covered() }
+
+    // An initial open failure also warrants a retry without a fragment.
+    // Supersede that retry; its completion must not poison the new document.
+    reader.cancel()
+    try FileManager.default.removeItem(at: url)
+    do {
+        try await reader.load(url)
+        preconditionFailure("Missing document opened")
+    } catch is SourceFile.ReadError {}
+    precondition(message?.contains("⌘R") == true && reopen() == [nil])
+    try Data((blanks + document).utf8).write(to: url)
+    try Data("# Successor\n".utf8).write(to: replacement)
+    var retryStarted = false
+    let retry = Task { @MainActor in
+        retryStarted = true
+        try await reader.load(url)
+    }
+    while !retryStarted { await Task.yield() }
+    retry.cancel()
+    try await reader.load(replacement)
+    do { try await retry.value } catch is CancellationError {}
+    precondition(reader.isIndexComplete && visible("Successor") && message == nil && reopen().isEmpty)
+
+    // Copy-only failures must leave the readable document intact.
+    reader.writeCode = { _ in false }
+    for (body, reason) in [(Data("test".utf8), "clipboard"), (Data([0xff]), "UTF-8")] {
+        try (Data("```\n".utf8) + body + Data("\n```\n".utf8)).write(to: url)
+        try await reader.load(url)
+        let copy = page.subviews.compactMap { ($0 as? BlockView)?.codeCopyButton }.first!
+        copy.performClick(nil)
+        try await waitFor { copy.toolTip?.contains(reason) == true }
+        precondition(reader.isIndexComplete && message == nil && reopen().isEmpty)
+    }
 
     // Exercise both safety paths with small caps instead of huge test files.
     let limited = "# First\n\n# Second\n\n[ref]: https://example.org/\n\nBody\n"
     try Data(limited.utf8).write(to: url)
     try await reader.load(url, limits: .init(headings: 1, references: 0))
-    precondition(reader.isIndexComplete && visible("Body") && visible("Second"))
+    precondition(reader.isIndexComplete && visible("Body") && visible("Second") && reopen().isEmpty)
     precondition(message?.contains("headings") == true && message?.contains("reference links") == true)
     try await reader.load(url, limits: .init(blocks: 2))
     try await waitFor { message?.contains("limit") == true }
-    precondition(!reader.isIndexComplete && visible("Second") && !visible("Body"))
+    precondition(!reader.isIndexComplete && visible("Second") && !visible("Body") && reopen().isEmpty)
     reader.cancel()
     precondition(message == nil && page.subviews.isEmpty && !reader.isIndexComplete)
 
@@ -134,7 +187,6 @@ func testViewportScheduling() async throws {
     // Start the old preview on this actor before replacing it. A canceled
     // continuation must never clear the successor's document or index state.
     try Data(document.utf8).write(to: url)
-    try Data("# Successor\n".utf8).write(to: replacement)
     let preview = PreviewViewController()
     let next = preview.view as! ReaderView
     // Dismiss a live preview while its deferred prefetch is still pending.

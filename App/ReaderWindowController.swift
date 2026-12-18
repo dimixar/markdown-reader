@@ -66,10 +66,12 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
     }
 
-    func navigate(to fragment: String?) {
-        guard let fragment, !fragment.isEmpty else { return }
-        if isLoading { pendingFragment = fragment }
-        else { reader.jump(to: fragment) }
+    func reopen(fragment: String?) {
+        if isLoading {
+            if let fragment, !fragment.isEmpty { pendingFragment = fragment }
+            return
+        }
+        reader.reopen(fragment: fragment) { load(fragment: $0) }
     }
 
     @objc func reloadDocument(_ sender: Any?) { load() }

@@ -124,6 +124,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
     private var rendering: Task<Void, Error>?
     private var settling: Task<Void, Never>?
     private var generation = 0
+    private var documentFailed = false
     private var isPositioning = false
     private var previousY: CGFloat = 0
     private var movement: CGFloat = 0
@@ -153,6 +154,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
 
     func cancel() {
         generation += 1
+        documentFailed = false
         opening?.cancel()
         opening = nil
         movement = 0
@@ -241,7 +243,12 @@ final class ReaderView: NSView, NSTextViewDelegate {
             viewportChanged()
         } catch {
             guard generation == token else { throw CancellationError() }
-            cancel()
+            if host == .application, !Task.isCancelled, !(error is CancellationError),
+               !(error is MarkdownScanner.ScanLimitExceeded) {
+                readFailed(generation: token)
+            } else {
+                cancel()
+            }
             throw error
         }
     }
@@ -322,7 +329,19 @@ final class ReaderView: NSView, NSTextViewDelegate {
     private func readFailed(generation token: Int) {
         guard generation == token else { return }
         cancel()
-        showNotice("This file changed or could no longer be read. Reopen it to try again.")
+        if host == .application {
+            documentFailed = true
+            showNotice("This file changed or couldn’t be read. Press ⌘R or reopen it to try again.")
+        } else {
+            showNotice("This file changed or could no longer be read. Reopen it to try again.")
+        }
+    }
+
+    /// Only an explicit duplicate open can request a retry. A partial index,
+    /// a warning or a Copy error does not invalidate a readable document.
+    func reopen(fragment: String?, retry: (String?) -> Void) {
+        if documentFailed { retry(fragment) }
+        else if let fragment, !fragment.isEmpty { jump(to: fragment) }
     }
 
     private func showIndexStatus(_ metadata: MarkdownScanner.MetadataLimitHits,
