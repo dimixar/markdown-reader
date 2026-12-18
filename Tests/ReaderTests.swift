@@ -12,6 +12,8 @@ struct ReaderTests {
         testReferenceExpansionBudget()
         testTableParsing()
         _ = NSApplication.shared
+        try await testCode()
+        try await testFeatureIntegration()
         await testPreparedText()
         await testTextViewReuse()
         try await testTableLayout()

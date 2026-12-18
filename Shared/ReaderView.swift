@@ -51,11 +51,25 @@ private actor ViewportWorker {
     }
 }
 
+/// One bounded copy read per reader, independent of visible fragment work.
+private actor CodeCopyWorker {
+    func read(source: SourceFile, body: Range<Int>) throws -> String {
+        try CodeCopy.text(source: source, bodyRange: body)
+    }
+}
+
 /// Only the app opts in to document-relative files and high-resolution zoom.
 /// Quick Look keeps the same selectable alt text without requesting image I/O.
 @MainActor
 final class ReaderView: NSView, NSTextViewDelegate {
     var onOpenLink: ((URL) -> Void)?
+    var writeCode: (String) -> Bool = { text in
+        let item = NSPasteboardItem()
+        guard item.setString(text, forType: .string) else { return false }
+        let board = NSPasteboard.general
+        board.clearContents()
+        return board.writeObjects([item])
+    }
     private let scroll = NSScrollView()
     private let page = Page()
     private let notice = NSTextField(wrappingLabelWithString: "")
@@ -89,6 +103,9 @@ final class ReaderView: NSView, NSTextViewDelegate {
     private var heights = BlockLayout()
     private var headings: [String: Int] = [:]
     private var references: [String: String] = [:]
+    private var fences: [MarkdownScanner.FenceDescriptor] = []
+    private let copyWorker = CodeCopyWorker()
+    private var copying: Task<Void, Never>?
     private var pendingAnchor: String?
     private var jumpAnchor: Int?
     private var rendered: [Int: BlockView] = [:]
@@ -143,6 +160,8 @@ final class ReaderView: NSView, NSTextViewDelegate {
         indexing = nil
         rendering?.cancel()
         rendering = nil
+        copying?.cancel()
+        copying = nil
         settling?.cancel()
         settling = nil
         pendingAnchor = nil
@@ -157,6 +176,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
         heights = BlockLayout()
         headings = [:]
         references = [:]
+        fences = []
         tableWidths = [:]
         parsed = [:]
         clearViews(endingDocument: true)
@@ -190,6 +210,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
             blocks = prefix
             headings = scanner.headings
             references = scanner.references
+            fences = scanner.fences
             showIndexStatus(scanner.incompleteMetadata)
             lastWidth = columnWidth
             lastTableWidth = tableWidth
@@ -262,19 +283,25 @@ final class ReaderView: NSView, NSTextViewDelegate {
             let layout = BlockLayout(blocks: all, width: width, fontSize: size)
             guard !Task.isCancelled else { return }
             await self?.finishIndex(all, layout: layout, headings: rest.headings,
-                                    references: rest.references, metadata: rest.incompleteMetadata,
+                                    references: rest.references, fences: rest.fences, metadata: rest.incompleteMetadata,
                                     limit: limit, generation: token)
         }
     }
 
     private func finishIndex(_ all: [Block], layout: consuming BlockLayout, headings: [String: Int],
-                             references: [String: String],
+                             references: [String: String], fences: [MarkdownScanner.FenceDescriptor],
                              metadata: MarkdownScanner.MetadataLimitHits,
                              limit: MarkdownScanner.ScanLimitExceeded?, generation: Int) {
         guard generation == self.generation else { return }
         indexing = nil
         self.headings = headings
         blocks = all
+        self.fences = fences
+        // A continued fence can span the initial prefix. Enable its existing
+        // controls in place, leaving selection and the scroll anchor intact.
+        for (i, view) in rendered where view.codeCopyButton?.isEnabled == false {
+            configureCopy(view, at: i)
+        }
         // Preserve prefix measurements so an expanding scrollbar doesn't move
         // what the reader is looking at.
         var updated = consume layout
@@ -305,6 +332,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
         if let limit { messages.append(limit.localizedDescription) }
         if metadata.contains(.headings) { messages.append("Some headings couldn’t be indexed.") }
         if metadata.contains(.references) { messages.append("Some reference links couldn’t be indexed.") }
+        if metadata.contains(.fences) { messages.append("Some code blocks lack Copy and highlighting.") }
         if blocks.isEmpty { messages.append("This document has no visible content.") }
         showNotice(messages.isEmpty ? nil : messages.joined(separator: " "))
     }
@@ -690,9 +718,15 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 let dense = block.kind == .table || block.kind == .code
                 if dense && !requests.isEmpty { break }
                 let widths = block.tableHeader.flatMap { tableWidths[$0.range.lowerBound] }
+                let language: String?
+                if block.showsCodeCopy, !block.isContinuation, !block.continues,
+                   let fence = MarkdownScanner.fence(for: block, in: fences), fence.isComplete,
+                   fence.isClosed, fence.bodyRange == block.range {
+                    language = fence.language
+                } else { language = nil }
                 requests.append(BlockPreparation(index: i, block: block, cached: parsed[i],
                     width: block.kind == .table ? tableWidth : columnWidth, size: fontSize,
-                    widths: widths, graphic: block.kind == .table ? nil : graphics.result(i)))
+                    widths: widths, graphic: block.kind == .table ? nil : graphics.result(i), highlightLanguage: language))
                 if dense { break }
             }
             let definitions = references
@@ -742,6 +776,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
                              reusing: { self.textViews.popLast() })
         if item.parsed.localImage != nil, request.graphic != nil { graphics.didInstall(i) }
         view.onExpand = { [weak self] image in self?.showPreview(image) }
+        if block.showsCodeCopy { configureCopy(view, at: i) }
         if let id = block.tableHeader?.range.lowerBound {
             view.tableView?.resizingEnabled = resizingTable == id
             view.tableView?.onInteractionEnded = { [weak self, weak view] in
@@ -757,6 +792,38 @@ final class ReaderView: NSView, NSTextViewDelegate {
         heights.measure(i, height: view.frame.height)
         rendered.updateValue(view, forKey: i)?.removeFromSuperview()
         page.addSubview(view)
+    }
+
+    private func configureCopy(_ view: BlockView, at i: Int) {
+        guard let fence = MarkdownScanner.fence(for: blocks[i], in: fences), fence.isComplete else {
+            let pending = !isIndexComplete && (opening != nil || indexing != nil)
+            view.configureCopy(disabledReason: pending ? "Waiting for the complete code block" : "Code block not indexed")
+            return
+        }
+        guard fence.bodyRange.count <= CodeCopy.maximumBytes else {
+            view.configureCopy(disabledReason: "Code block exceeds the 8 MiB copy limit")
+            return
+        }
+        view.configureCopy(disabledReason: nil)
+        let token = generation
+        view.onCopyCode = { [weak self, weak view] in
+            guard let self, let view, self.generation == token,
+                  self.rendered[i] === view, let source = self.source else { return }
+            // Never copy the rendered substring. Preserve the entire fence,
+            // including trailing newlines, even when clicked midway through it.
+            self.copying?.cancel()
+            self.copying = Task { [weak self, weak view, copyWorker = self.copyWorker] in
+                do {
+                    let text = try await copyWorker.read(source: source, body: fence.bodyRange)
+                    guard !Task.isCancelled, let self, self.generation == token else { return }
+                    let ok = self.writeCode(text)
+                    view?.showCopyResult(error: ok ? nil : "Couldn’t write to the clipboard")
+                } catch {
+                    guard !Task.isCancelled, self?.generation == token else { return }
+                    view?.showCopyResult(error: error.localizedDescription)
+                }
+            }
+        }
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {

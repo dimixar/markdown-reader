@@ -1,6 +1,10 @@
 import AppKit
 import CoreText
 
+extension Block {
+    var showsCodeCopy: Bool { kind == .code && !isIndentedCode && graphic == nil }
+}
+
 extension ParsedBlock {
     /// Keep the callout title in the selectable, accessible text, including
     /// when a rendered equation replaces the initial TeX source.
@@ -54,7 +58,8 @@ struct BlockTextStyle {
         }
         if block.isContinuation { above = 0 }
         if block.continues { below = 0 }
-        innerWidth = max(24, width - inset * 2)
+        // Leave the native copy button a gutter, never cover selectable text.
+        innerWidth = max(24, width - inset * 2 - (block.showsCodeCopy ? 26 : 0))
     }
 }
 

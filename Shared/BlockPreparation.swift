@@ -36,11 +36,25 @@ final class PreparedText: @unchecked Sendable {
     private let container: NSTextContainer
     private let frame: NSRect
 
-    init(_ spans: [ParsedBlock.Span], block: Block, width: CGFloat, size: CGFloat) {
+    init(_ spans: [ParsedBlock.Span], block: Block, width: CGFloat, size: CGFloat, highlightLanguage: String? = nil) {
         style = BlockTextStyle(block: block, width: width, size: size)
         hasLinks = spans.contains { $0.link != nil }
         let content = TextRuns.styled(spans, font: style.font, color: style.color)
         storage = NSTextStorage(attributedString: content)
+        if let language = highlightLanguage, block.kind == .code,
+           !block.isContinuation, !block.continues, block.graphic == nil,
+           let runs = CodeHighlighting.highlight(storage.string, language: language) {
+            for run in runs {
+                let color: NSColor
+                switch run.role {
+                case .keyword: color = .systemPurple
+                case .string: color = .systemRed
+                case .comment: color = .secondaryLabelColor
+                case .number: color = .systemBlue
+                }
+                storage.addAttribute(.foregroundColor, value: color, range: run.range)
+            }
+        }
         let layout = NSLayoutManager()
         layout.backgroundLayoutEnabled = false
         let inner = style.innerWidth
@@ -106,9 +120,10 @@ struct BlockPreparation: Sendable {
     let widths: [CGFloat]?
     let graphic: GraphicResult?
     let nativeLease: NativeImageLease?
+    let highlightLanguage: String?
 
     init(index: Int, block: Block, cached: ParsedBlock?, width: CGFloat, size: CGFloat,
-         widths: [CGFloat]?, graphic: GraphicResult?) {
+         widths: [CGFloat]?, graphic: GraphicResult?, highlightLanguage: String? = nil) {
         self.index = index
         self.block = block
         self.cached = cached
@@ -125,6 +140,7 @@ struct BlockPreparation: Sendable {
             nativeLease = nil
             self.graphic = graphic
         }
+        self.highlightLanguage = highlightLanguage
     }
 
     struct Output: Sendable {
@@ -156,7 +172,8 @@ struct BlockPreparation: Sendable {
                 guard case .source = graphic else { return result }
             }
             if case .inline(let images) = graphic, !images.isEmpty { return result }
-            result.textLayout = PreparedText(parsed.displaySpans, block: block, width: width, size: size)
+            result.textLayout = PreparedText(parsed.displaySpans, block: block, width: width, size: size,
+                                             highlightLanguage: highlightLanguage)
         }
         return result
     }

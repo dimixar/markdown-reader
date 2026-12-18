@@ -22,6 +22,9 @@ final class BlockView: NSView {
     private let kind: Block.Kind
     private let panel: NSRect
     private var calloutTint: NSColor?
+    private(set) var codeCopyButton: NSButton?
+    private var copyFeedback: Task<Void, Never>?
+    var onCopyCode: (() -> Void)?
     private(set) var tableView: TableView?
     private var preparedText: PreparedText?
     private(set) var graphicView: GraphicView?
@@ -118,7 +121,7 @@ final class BlockView: NSView {
         // Preserve the measured row on revisit while revalidating its file.
         // Unlike a blank graphic placeholder, the alternative is selectable.
         let pendingHeight = local && awaitingGraphic ? min(500, placeholderHeight - style.below) : 0
-        let panelHeight = max(pendingHeight,
+        let panelHeight = max(block.showsCodeCopy ? 28 : 0, pendingHeight,
                               height + topPadding + (block.continues ? 0 : style.padding))
         panel = NSRect(x: 0, y: style.above, width: width, height: panelHeight)
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: style.above + panelHeight + style.below))
@@ -132,9 +135,78 @@ final class BlockView: NSView {
             default: calloutTint = .systemBlue
             }
         }
+        if block.showsCodeCopy {
+            // Avoid the image convenience initializer's intrinsic sizing for
+            // each scrolled fragment: this control already has a fixed gutter.
+            let button = NSButton()
+            button.setButtonType(.momentaryPushIn)
+            button.imagePosition = .imageOnly
+            button.image = Self.copyIcon
+            button.target = self
+            button.action = #selector(copyCode)
+            button.isBordered = false
+            button.contentTintColor = .secondaryLabelColor
+            button.frame = NSRect(x: width - 28, y: min(6, (panelHeight - 24) / 2), width: 24, height: 24)
+            button.setAccessibilityLabel("Copy code block")
+            codeCopyButton = button
+            addSubview(button)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic view") }
+
+    /// Drawing the template avoids loading the system symbol catalog when
+    /// code is the first thing on screen.
+    private static let copyIcon: NSImage = {
+        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: true) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.saveGState()
+            defer { context.restoreGState() }
+            context.setStrokeColor(gray: 0, alpha: 1)
+            context.setLineWidth(1.25)
+            context.setLineJoin(.round)
+            let x = rect.midX, y = rect.midY
+            // Two overlapping sheets, leaving the foreground sheet unfilled.
+            context.stroke(CGRect(x: x - 2, y: y - 2, width: 8, height: 9))
+            context.move(to: CGPoint(x: x - 4.5, y: y + 2))
+            context.addLine(to: CGPoint(x: x - 6, y: y + 2))
+            context.addLine(to: CGPoint(x: x - 6, y: y - 6))
+            context.addLine(to: CGPoint(x: x + 2, y: y - 6))
+            context.addLine(to: CGPoint(x: x + 2, y: y - 4.5))
+            context.strokePath()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
+
+    @objc private func copyCode() { onCopyCode?() }
+
+    func configureCopy(disabledReason: String?) {
+        guard let button = codeCopyButton else { return }
+        if button.isEnabled != (disabledReason == nil) { button.isEnabled = disabledReason == nil }
+        let hint = disabledReason ?? "Copy entire code block"
+        button.toolTip = hint
+        button.setAccessibilityHelp(hint)
+    }
+
+    func showCopyResult(error: String?) {
+        guard let button = codeCopyButton else { return }
+        let message = error ?? "Code copied"
+        let symbol = error == nil ? "checkmark" : "exclamationmark.triangle"
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: message)
+        button.toolTip = message
+        button.setAccessibilityHelp(message)
+        NSAccessibility.post(element: button, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        copyFeedback?.cancel()
+        copyFeedback = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            codeCopyButton?.image = Self.copyIcon
+            configureCopy(disabledReason: nil)
+        }
+    }
 
     /// Keep a focused table and its cells alive across an appearance change.
     /// A pending upgrade is retried once all fragments are idle.
