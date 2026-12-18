@@ -21,6 +21,7 @@ final class EquationAttachment: NSTextAttachment {
 final class BlockView: NSView {
     private let kind: Block.Kind
     private let panel: NSRect
+    private var calloutTint: NSColor?
     private(set) var tableView: TableView?
     private var codeLayout: PreparedCode?
     private(set) var graphicView: GraphicView?
@@ -63,44 +64,12 @@ final class BlockView: NSView {
             }
             return
         }
-        let font: NSFont
-        var inset: CGFloat = 0
-        var above: CGFloat = 0
-        var below: CGFloat = 15
-        var padding: CGFloat = 0
-        var color = NSColor.labelColor
-        switch block.kind {
-        case .heading(let level):
-            let scale: [CGFloat] = [2, 1.55, 1.28, 1.12, 1, 0.94]
-            font = .systemFont(ofSize: size * scale[min(5, max(0, level - 1))], weight: .bold)
-            above = level == 1 ? 2 : 12
-            below = 10
-        case .code:
-            font = .monospacedSystemFont(ofSize: size * 0.85, weight: .regular)
-            inset = 16
-            padding = 12
-        case .quote:
-            font = .systemFont(ofSize: size)
-            color = .secondaryLabelColor
-            inset = 18
-            padding = 4
-        case .table:
-            font = .systemFont(ofSize: size * 0.9)
-            inset = 12
-            padding = 10
-        case .list:
-            font = .systemFont(ofSize: size)
-            inset = 6
-            below = 10
-        case .rule:
+        if block.kind == .rule {
             panel = NSRect(x: 0, y: 7, width: width, height: 1)
             super.init(frame: NSRect(x: 0, y: 0, width: width, height: 24))
             return
-        default: font = .systemFont(ofSize: size)
         }
-        if block.isContinuation { above = 0 }
-        if block.continues { below = 0 }
-        let innerWidth = max(24, width - inset * 2)
+        let style = BlockTextStyle(block: block, width: width, size: size)
         let text: NSTextView
         let height: CGFloat
         if let code {
@@ -110,19 +79,31 @@ final class BlockView: NSView {
         } else {
             var equations: [String: RenderedGraphic] = [:]
             if case .inline(let images) = graphic { equations = images }
-            let string = Self.styled(parsed.spans, font: font, color: color, equations: equations, width: innerWidth)
+            let string = TextRuns.styled(parsed.displaySpans, font: style.font, color: style.color) { tex in
+                guard let image = equations[tex] else { return nil }
+                return EquationAttachment(graphic: image, font: style.font, width: style.innerWidth)
+            }
             text = Self.textView(string, delegate: delegate)
-            text.textContainer?.size = NSSize(width: innerWidth, height: .greatestFiniteMagnitude)
+            text.textContainer?.size = NSSize(width: style.innerWidth, height: .greatestFiniteMagnitude)
             let layout = text.textLayoutManager!
             layout.ensureLayout(for: layout.documentRange)
-            height = max(ceil(layout.usageBoundsForTextContainer.height), ceil(font.pointSize * 1.3))
+            height = max(ceil(layout.usageBoundsForTextContainer.height), ceil(style.font.pointSize * 1.3))
         }
-        let topPadding = block.isContinuation ? 0 : padding
-        text.frame = NSRect(x: inset, y: above + topPadding, width: innerWidth, height: height)
-        let panelHeight = height + topPadding + (block.continues ? 0 : padding)
-        panel = NSRect(x: 0, y: above, width: width, height: panelHeight)
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: above + panelHeight + below))
+        let topPadding = block.isContinuation ? 0 : style.padding
+        text.frame = NSRect(x: style.inset, y: style.above + topPadding, width: style.innerWidth, height: height)
+        let panelHeight = height + topPadding + (block.continues ? 0 : style.padding)
+        panel = NSRect(x: 0, y: style.above, width: width, height: panelHeight)
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: style.above + panelHeight + style.below))
         addSubview(text)
+        if kind == .callout {
+            switch block.calloutTitle ?? parsed.calloutLabel {
+            case "Tip": calloutTint = .systemGreen
+            case "Important": calloutTint = .systemPurple
+            case "Warning": calloutTint = .systemOrange
+            case "Caution": calloutTint = .systemRed
+            default: calloutTint = .systemBlue
+            }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic view") }
@@ -152,55 +133,18 @@ final class BlockView: NSView {
         return text
     }
 
-    static func styled(_ spans: [ParsedBlock.Span], font: NSFont, color: NSColor,
-                       alignment: NSTextAlignment = .left, paragraphSpacing: CGFloat = 3,
-                       equations: [String: RenderedGraphic] = [:], width: CGFloat = 0) -> NSAttributedString {
-        let output = NSMutableAttributedString()
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = round(font.pointSize * 0.26)
-        paragraph.paragraphSpacing = paragraphSpacing
-        paragraph.alignment = alignment
-        paragraph.lineBreakMode = .byWordWrapping
-        for span in spans {
-            if let tex = span.math, let image = equations[tex] {
-                let attachment = EquationAttachment(graphic: image, font: font, width: width)
-                let run = NSMutableAttributedString(attachment: attachment)
-                run.addAttributes([.paragraphStyle: paragraph, .link: "equation:expand"],
-                                  range: NSRange(location: 0, length: run.length))
-                output.append(run)
-                continue
-            }
-            var face = font
-            var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: color, .paragraphStyle: paragraph]
-            if span.style.contains(.code) {
-                face = .monospacedSystemFont(ofSize: font.pointSize * 0.88, weight: .regular)
-                attributes[.backgroundColor] = NSColor.quaternaryLabelColor.withAlphaComponent(0.09)
-            }
-            if span.style.contains(.stronglyEmphasized) || span.isTableHeader {
-                face = NSFontManager.shared.convert(face, toHaveTrait: .boldFontMask)
-            }
-            if span.style.contains(.emphasized) {
-                face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask)
-            }
-            if span.style.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            attributes[.font] = face
-            if let link = span.link {
-                attributes[.link] = link
-                attributes[.foregroundColor] = NSColor.linkColor
-            }
-            output.append(NSAttributedString(string: span.text, attributes: attributes))
-        }
-        return output
-    }
-
     override func draw(_ dirtyRect: NSRect) {
         if tableView != nil || graphicView != nil { return }
         switch kind {
-        case .code, .table:
+        case .code, .table, .frontMatter:
             NSColor.labelColor.withAlphaComponent(0.05).setFill()
             NSBezierPath(roundedRect: panel, xRadius: 8, yRadius: 8).fill()
-        case .quote:
-            NSColor.controlAccentColor.withAlphaComponent(0.55).setFill()
+        case .quote, .callout:
+            if let calloutTint {
+                calloutTint.withAlphaComponent(0.07).setFill()
+                NSBezierPath(roundedRect: panel, xRadius: 6, yRadius: 6).fill()
+            }
+            (calloutTint ?? NSColor.controlAccentColor.withAlphaComponent(0.55)).setFill()
             NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: 3, height: panel.height), xRadius: 1.5, yRadius: 1.5).fill()
         case .rule:
             NSColor.separatorColor.setFill()

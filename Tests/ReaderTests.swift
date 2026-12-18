@@ -4,8 +4,11 @@ import AppKit
 struct ReaderTests {
     @MainActor static func main() async throws {
         try testScanner()
+        try await testSourceFile(URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
         testHeights()
         testParsing()
+        try testStructure()
+        testReferenceExpansionBudget()
         testTableParsing()
         _ = NSApplication.shared
         try await testTableLayout()
@@ -73,6 +76,34 @@ struct ReaderTests {
         precondition(parsed[2].spans.map(\.text).joined().contains("\n•"))
         precondition(parsed[3].spans.first?.text == "**not bold**")
         precondition(parsed[4].columns == 2)
+    }
+
+    private static func testReferenceExpansionBudget() {
+        // Each candidate adds 1 KiB including Markdown syntax. The first 64
+        // fit exactly; resolving the next one would exceed the fragment budget.
+        let labels = (1000...1064).map(String.init)
+        let raw = "[1000] " + labels.map { "[\($0)]" }.joined(separator: " ")
+        let prefix = "https://example.org/"
+        let padding = 1024 - "\n\n[1000]: <\(prefix)1000>".utf8.count
+        let base = prefix + String(repeating: "a", count: padding)
+        let references = Dictionary(uniqueKeysWithValues: labels.map { ($0, base + $0) })
+        let source = MarkdownSource(data: Data(raw.utf8))
+        let block = Block(range: 0..<raw.utf8.count, kind: .paragraph)
+        let parsed = ParsedBlock(block, source: source, references: references)
+        let links = parsed.spans.compactMap { $0.link?.absoluteString }
+        precondition(links.count == 65 && links[0] == links[1] && links.last == base + "1063")
+        precondition(parsed.spans.map(\.text).joined().hasSuffix("[1064]"))
+
+        // A non-fitting multibyte destination must not consume the 1 KiB left
+        // for a later short reference. Character-count budgeting would let it in.
+        let mixed = labels.prefix(63).map { "[\($0)]" }.joined(separator: " ") + " [big] [small]"
+        var destinations = references
+        destinations["big"] = prefix + String(repeating: "é", count: 512)
+        destinations["small"] = prefix + "ok"
+        let mixedBlock = Block(range: 0..<mixed.utf8.count, kind: .paragraph)
+        let other = ParsedBlock(mixedBlock, source: MarkdownSource(data: Data(mixed.utf8)), references: destinations)
+        precondition(other.spans.map(\.text).joined().hasSuffix("[big] small"))
+        precondition(other.spans.last?.link?.absoluteString == prefix + "ok")
     }
 
     /// Run real TextKit layout without opening a window, changing a default, or

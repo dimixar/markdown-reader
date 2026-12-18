@@ -1,0 +1,101 @@
+import Foundation
+
+/// Focused subset checks, not a CommonMark conformance suite.
+func testStructure() throws {
+    func scan(_ text: String, size: Int = 64) -> (MarkdownSource, [Block], MarkdownScanner) {
+        let source = MarkdownSource(data: Data(text.utf8))
+        var scanner = MarkdownScanner(source: source, maximumBlockBytes: size)
+        var blocks: [Block] = []
+        while let block = scanner.next() { blocks.append(block) }
+        return (source, blocks, scanner)
+    }
+
+    do {
+        let (source, blocks, _) = scan("\u{FEFF}---\r\ntitle: Café\r\n---\r\n# Heading\r\n")
+        precondition(blocks.map(\.kind) == [.frontMatter, .heading(1)])
+        precondition(source.text(blocks[0]).contains("title: Café"))
+        precondition(ParsedBlock(blocks[0], source: source, references: [:]).spans.map(\.text).joined().contains("title: Café"))
+        precondition(scan("---\nnot yaml\n---\n").1.first?.kind == .rule)
+        precondition(scan("---\ntitle: Missing close\n").1.first?.kind == .rule)
+        precondition(scan("text\n---\n").1.first?.kind == .heading(2))
+        let heading = scan("---\n# Heading: literal\n---\n")
+        precondition(heading.1.first?.kind == .rule && heading.2.headings["heading-literal"] != nil)
+        precondition(scan("---\n[doc](https://example.com)\n---\n").1.first?.kind == .rule)
+        let oversized = "---\nkey: " + String(repeating: "a", count: 100) + "\n---\n"
+        precondition(scan(oversized).1.first?.kind == .rule)
+    }
+    do {
+        let (source, blocks, _) = scan("> [!NOTE]\n> First\n> second\n\n> [!UNKNOWN]\n> Literal\n")
+        precondition(blocks.map(\.kind) == [.callout, .quote])
+        let callout = ParsedBlock(blocks[0], source: source, references: [:])
+        precondition(callout.calloutLabel == "Note")
+        precondition(!callout.spans.map(\.text).joined().contains("[!NOTE]"))
+        let unknown = ParsedBlock(blocks[1], source: source, references: [:])
+        precondition(unknown.spans.map(\.text).joined().contains("[!UNKNOWN]"))
+        let long = "> [!TIP]\n" + String(repeating: "> A line of quoted text.\n", count: 20)
+        let (s, parts, _) = scan(long)
+        precondition(parts.count > 1 && parts.allSatisfy { $0.kind == .callout && $0.calloutTitle == "Tip" })
+        for title in ["Note", "Important", "Warning", "Caution"] {
+            let raw = long.replacingOccurrences(of: "!TIP", with: "!" + title.uppercased())
+            let (source, pieces, _) = scan(raw)
+            precondition(pieces.count > 1 && pieces.allSatisfy { $0.calloutTitle == title })
+            let labels = pieces.compactMap { ParsedBlock($0, source: source, references: [:]).calloutLabel }
+            precondition(labels == [title])
+        }
+        precondition(ParsedBlock(parts[0], source: s, references: [:]).calloutLabel == "Tip")
+        precondition(parts.dropFirst().allSatisfy { ParsedBlock($0, source: s, references: [:]).calloutLabel == nil })
+    }
+    do {
+        let nested = scan("- outer\n  - inner\n    - deep\n  continuation\n\n> outer\n> > inner\nlazy line\n")
+        precondition(nested.1.map(\.kind) == [.list, .quote])
+        precondition(nested.0.text(nested.1[0]).contains("  - inner"))
+        precondition(nested.0.text(nested.1[1]).contains("lazy line"))
+        let competing = scan("> text\n[ref]: https://example.com\n| A | B |\n| - | - |\n| x | y |\n$$x$$\n")
+        precondition(competing.2.references["ref"] == "https://example.com")
+        precondition(competing.1.contains { $0.kind == .table })
+        precondition(competing.1.contains { $0.graphic == .math })
+        let table = scan("| A \\| B | C |\n| --- | --- |\n| x | y |\n")
+        precondition(table.1.first?.kind == .table && table.1.first?.tableHeader?.columns == 2)
+        let parsed = ParsedBlock(table.1[0], source: table.0, references: [:])
+        precondition(parsed.columns == 2 && parsed.tableRows[0][0].map(\.text).joined() == "A | B")
+        precondition(scan("| A | B |\n| --- |\n").1.first?.kind != .table)
+        precondition(scan("a \\| b\n--- | ---\n").1.first?.kind != .table)
+    }
+    do {
+        let text = "```Swift\r\nhello\r\n```\r\n```\n```\n```python\n" + String(repeating: "x", count: 100)
+        let (source, blocks, scanner) = scan(text)
+        let fences = blocks.filter { $0.kind == .code }
+        let first = scanner.fence(for: fences[0])!
+        precondition(first.language == "swift" && first.isClosed && first.isComplete)
+        precondition(source.text(first.bodyRange) == "hello\r\n")
+        let empty = scanner.fence(for: fences[1])!
+        precondition(empty.bodyRange.isEmpty && empty.isClosed && empty.language == nil)
+        let last = scanner.fence(for: fences.last!)!
+        precondition(last.language == "python" && !last.isClosed && last.isComplete)
+        precondition(source.text(last.bodyRange) == String(repeating: "x", count: 100))
+    }
+    do {
+        // Force rolling-window boundaries and a saturated descriptor budget.
+        let url = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+            .appendingPathComponent("structure-window.md")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let body = String(repeating: "line\r\n", count: 16_000)
+        let text = "```python\r\n" + body + "```\r\n```unknown-" + String(repeating: "a", count: 60) + "\nx\n```\n"
+        try Data(text.utf8).write(to: url)
+        var limits = MarkdownScanner.IndexLimits()
+        limits.fences = 1
+        var scanner = MarkdownScanner(file: try SourceFile(url: url), limits: limits)
+        var blocks: [Block] = []
+        var observedIncomplete = false
+        while true {
+            let batch = try scanner.scanBatch(maximumBytes: 127, maximumBlocks: 2)
+            blocks.append(contentsOf: batch.blocks)
+            observedIncomplete = observedIncomplete || scanner.fences.contains { !$0.isComplete }
+            if batch.isAtEnd { break }
+        }
+        precondition(observedIncomplete && scanner.incompleteMetadata.contains(.fences))
+        let first = scanner.fence(for: blocks[0])!
+        precondition(first.isComplete && first.isClosed && first.bodyRange.count == body.utf8.count)
+        precondition(scanner.fence(for: blocks.last!) == nil)
+    }
+}

@@ -19,12 +19,25 @@ struct ParsedBlock: Sendable {
     var columns: Int { tableAlignments.count }
     var mayUseReferences = false
     var hasInlineMath = false
+    /// Display once, on the opening fragment only; continuations remain callouts.
+    var calloutLabel: String?
 
     init(_ block: Block, source: MarkdownSource, references: [String: String]) {
         var raw = source.text(block)
         if raw.last?.isNewline == true { raw.removeLast() }
         spans = []
         switch block.kind {
+        case .frontMatter:
+            spans = [Span(text: raw)]
+            return
+        case .callout where !block.isContinuation:
+            // Manually constructed callout blocks use the same marker lookup
+            // as the scanner. Unsupported marker text is never stripped.
+            let end = raw.firstIndex(where: { $0.isNewline }) ?? raw.endIndex
+            if let type = Block.Callout(marker: String(raw[..<end])) {
+                calloutLabel = (block.callout ?? type).title
+                raw = end == raw.endIndex ? "" : String(raw[raw.index(after: end)...])
+            }
         case .code:
             if block.isIndentedCode {
                 raw = raw.split(separator: "\n", omittingEmptySubsequences: false).map { line in
@@ -146,6 +159,9 @@ struct ParsedBlock: Sendable {
     // never the entire global dictionary. Literal code stays literal.
     private static func withDefinitions(_ raw: String, references: [String: String]) -> String {
         guard !references.isEmpty, raw.contains("[") else { return raw }
+        // A 4 KiB fragment can reference hundreds of distinct long destinations.
+        // Bound what we hand Foundation; excess labels remain readable as source.
+        var remaining = 64 * 1024
         var seen = Set<String>()
         var result = raw
         for candidate in raw.split(separator: "[", omittingEmptySubsequences: false).dropFirst() {
@@ -153,6 +169,9 @@ struct ParsedBlock: Sendable {
             let label = String(candidate[..<end])
             let key = MarkdownScanner.normalizedLabel(label)
             guard let url = references[key], seen.insert(key).inserted else { continue }
+            let cost = "\n\n[]: <>".utf8.count + label.utf8.count + url.utf8.count
+            guard cost <= remaining else { continue }
+            remaining -= cost
             result += "\n\n[\(label)]: <\(url)>"
         }
         return result

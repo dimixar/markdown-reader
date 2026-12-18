@@ -1,5 +1,4 @@
 import AppKit
-import CoreText
 
 /// Ordinary tables scroll directly with the page. Only overflowing tables
 /// need a nested horizontal scroll view.
@@ -158,7 +157,7 @@ struct PreparedTable: Sendable {
                 @unknown default: alignment = .left
                 }
                 let spans = row.indices.contains(column) ? row[column] : []
-                let string = TableLayout.styled(spans, font: font, alignment: alignment)
+                let string = TextRuns.styled(spans, font: font, alignment: alignment, paragraphSpacing: 0)
                 cells.append(TableTextLayout(string))
                 if !usesEqualDefaults {
                     let extra = index == 0 && column == count - 1 && hasButton ? TableLayout.buttonSpace : 0
@@ -259,48 +258,6 @@ private enum TableLayout {
 
     static func columnCount(_ parsed: ParsedBlock) -> Int {
         max(1, max(parsed.columns, parsed.tableRows.map(\.count).max() ?? 0))
-    }
-
-    static func styled(_ spans: [ParsedBlock.Span], font: NSFont, alignment: NSTextAlignment) -> NSAttributedString {
-        let output = NSMutableAttributedString()
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = round(font.pointSize * 0.26)
-        paragraph.paragraphSpacing = 0
-        paragraph.alignment = alignment
-        paragraph.lineBreakMode = .byWordWrapping
-        let immutableParagraph = paragraph.copy() as! NSParagraphStyle
-        for span in spans {
-            var face = font
-            var attributes: [NSAttributedString.Key: Any] = [
-                .foregroundColor: NSColor.labelColor, .paragraphStyle: immutableParagraph
-            ]
-            if span.style.contains(.code) {
-                face = .monospacedSystemFont(ofSize: font.pointSize * 0.88, weight: .regular)
-                attributes[.backgroundColor] = NSColor.quaternaryLabelColor.withAlphaComponent(0.09)
-            }
-            if span.style.contains(.stronglyEmphasized) || span.isTableHeader {
-                face = adding(.traitBold, to: face)
-            }
-            if span.style.contains(.emphasized) { face = adding(.traitItalic, to: face) }
-            if span.style.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            attributes[.font] = face
-            if let link = span.link {
-                attributes[.link] = link
-                attributes[.foregroundColor] = NSColor.linkColor
-            }
-            output.append(NSAttributedString(string: span.text, attributes: attributes))
-        }
-        return output
-    }
-
-    private static func adding(_ trait: CTFontSymbolicTraits, to font: NSFont) -> NSFont {
-        // Resolve an actual face, retaining existing traits (including bold when
-        // adding italic and monospace for code). Unlike NSFontManager, CoreText
-        // font matching is safe on the preparation worker.
-        guard let converted = CTFontCreateCopyWithSymbolicTraits(font as CTFont, 0, nil, trait, trait) else {
-            return font
-        }
-        return converted as NSFont
     }
 
     static func widths(_ fractions: [CGFloat]?, defaults: [CGFloat], viewportWidth: CGFloat,

@@ -1,18 +1,39 @@
 import Foundation
 
-/// Immutable source storage shared by the structural index and viewport parser.
-/// No decoded, document-wide String or second byte array is retained.
+/// Owned bytes for a parser request (or the entire input for an in-memory scan).
+/// Parser ranges always refer to absolute offsets in the original document.
 struct MarkdownSource: Sendable {
-    private(set) var data: Data
+    struct Slice: Sendable {
+        let data: Data
+        let origin: Int
 
-    init(data: Data) {
-        self.data = data
+        func contains(_ range: Range<Int>) -> Bool {
+            range.lowerBound >= origin && range.upperBound - origin <= data.count
+        }
+
+        func text(_ range: Range<Int>) -> String {
+            precondition(contains(range), "Source bytes were not included in this parser request")
+            let local = (range.lowerBound - origin)..<(range.upperBound - origin)
+            return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                String(decoding: bytes[local], as: UTF8.self)
+            }
+        }
+    }
+
+    private let body: Slice
+    private let header: Slice?
+    var data: Data { body.data }
+
+    init(data: Data) { self.init(data: data, origin: 0, header: nil) }
+
+    init(data: Data, origin: Int, header: Slice?) {
+        body = Slice(data: data, origin: origin)
+        self.header = header
     }
 
     func text(_ range: Range<Int>) -> String {
-        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            String(decoding: bytes[range], as: UTF8.self)
-        }
+        if body.contains(range) { return body.text(range) }
+        return (header ?? body).text(range)
     }
 
     func text(_ block: Block) -> String { text(block.range) }
@@ -25,7 +46,32 @@ struct Block: Sendable, Equatable {
     static let maximumBytes = 4_096
 
     enum Kind: Sendable, Equatable {
-        case heading(Int), paragraph, list, quote, code, table, rule
+        case heading(UInt8), paragraph, list, quote, callout, frontMatter, code, table, rule
+    }
+
+    enum Callout: UInt8, Sendable {
+        case note = 1, tip, important, warning, caution
+
+        init?(marker: String) {
+            switch marker.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+            case "> [!NOTE]": self = .note
+            case "> [!TIP]": self = .tip
+            case "> [!IMPORTANT]": self = .important
+            case "> [!WARNING]": self = .warning
+            case "> [!CAUTION]": self = .caution
+            default: return nil
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .note: return "Note"
+            case .tip: return "Tip"
+            case .important: return "Important"
+            case .warning: return "Warning"
+            case .caution: return "Caution"
+            }
+        }
     }
 
     /// One shared descriptor per table. Later fragments can be parsed in
@@ -44,29 +90,54 @@ struct Block: Sendable, Equatable {
         }
     }
 
+    private struct Flags: OptionSet, Sendable {
+        let rawValue: UInt8
+        static let continuation = Self(rawValue: 1 << 0)
+        static let continues = Self(rawValue: 1 << 1)
+        static let indentedCode = Self(rawValue: 1 << 2)
+    }
+
+    static let maximumLineCount = Int(UInt32.max)
+
+    // Keep byte offsets full-width. The remaining fields share the last eight
+    // bytes, for a 32-byte descriptor on 64-bit macOS (regression-tested).
     let range: Range<Int>
-    let kind: Kind
     let tableHeader: TableHeader?
+    private let storedLineCount: UInt32
+    let kind: Kind
     /// Complete, bounded render candidate. The code kind also provides a literal fallback.
     let graphic: GraphicKind?
+    private let flags: Flags
+
     /// Source lines touched by this fragment; a split long line counts as one.
-    let lineCount: Int
-    let isContinuation: Bool
-    let continues: Bool
+    var lineCount: Int { Int(storedLineCount) }
+    var isContinuation: Bool { flags.contains(.continuation) }
+    var continues: Bool { flags.contains(.continues) }
     /// Only true for four-column indented code, never for fenced contents.
-    let isIndentedCode: Bool
+    var isIndentedCode: Bool { flags.contains(.indentedCode) }
+    var callout: Callout? { Callout(rawValue: (flags.rawValue >> 3) & 7) }
+    var calloutTitle: String? { callout?.title }
 
     init(range: Range<Int>, kind: Kind, lineCount: Int = 1,
          isContinuation: Bool = false, continues: Bool = false, isIndentedCode: Bool = false,
-         tableHeader: TableHeader? = nil, graphic: GraphicKind? = nil) {
+         tableHeader: TableHeader? = nil, graphic: GraphicKind? = nil, callout: Callout? = nil) {
+        guard let storedLineCount = UInt32(exactly: lineCount) else {
+            preconditionFailure("Block line count must be nonnegative and fit its descriptor")
+        }
+        if case .heading(let level) = kind {
+            precondition((1...6).contains(level), "Markdown heading levels are 1 through 6")
+        }
         self.range = range
-        self.kind = kind
         self.tableHeader = tableHeader
+        self.storedLineCount = storedLineCount
+        self.kind = kind
         self.graphic = graphic
-        self.lineCount = lineCount
-        self.isContinuation = isContinuation
-        self.continues = continues
-        self.isIndentedCode = isIndentedCode
+        var flags: Flags = []
+        if isContinuation { flags.insert(.continuation) }
+        if continues { flags.insert(.continues) }
+        if isIndentedCode { flags.insert(.indentedCode) }
+        if let callout { flags.formUnion(Flags(rawValue: callout.rawValue << 3)) }
+        self.flags = flags
     }
 }
 
@@ -83,33 +154,141 @@ struct Block: Sendable, Equatable {
 /// candidates remain whole within their own limits; fallback code is fragmented.
 /// Definitions are omitted from rendered blocks. Invalid UTF-8 is lossily decoded
 /// only when a consumer requests text; valid UTF-8 is never split mid-scalar.
-struct MarkdownScanner {
+struct MarkdownScanner: Sendable {
+    struct ScanBatch: Sendable {
+        let blocks: [Block]
+        let isAtEnd: Bool
+        /// Bytes returned by new reads for this batch, excluding carried overlap.
+        let bytesRead: Int
+    }
+
+    struct IndexLimits: Sendable {
+        var blocks = 1_000_000
+        var headings = 100_000
+        var headingBytes = 16 * 1024 * 1024
+        var references = 25_000
+        var referenceBytes = 8 * 1024 * 1024
+        var fences = 200_000
+    }
+
+    struct MetadataLimitHits: OptionSet, Sendable {
+        let rawValue: UInt8
+        static let headings = Self(rawValue: 1 << 0)
+        static let references = Self(rawValue: 1 << 1)
+        static let fences = Self(rawValue: 1 << 2)
+    }
+
+    struct ScanLimitExceeded: LocalizedError {
+        enum Resource: Sendable { case blocks }
+        let resource = Resource.blocks
+        let limit: Int
+        let offset: Int
+
+        var errorDescription: String? {
+            "Rich preview stopped: this file exceeds the limit of \(limit.formatted()) Markdown blocks."
+        }
+    }
+
+    /// One record per ordinary fenced block, capped independently of Block storage.
+    struct FenceDescriptor: Sendable {
+        let id: Int
+        var bodyRange: Range<Int>
+        let language: String?
+        var isClosed: Bool
+        var isComplete: Bool
+    }
+
+    private(set) var fences: [FenceDescriptor] = []
+    private var activeFence: Int?
+
+    /// Includes empty fenced blocks. An unavailable or unfinished record disables copy.
+    func fence(for block: Block) -> FenceDescriptor? { Self.fence(for: block, in: fences) }
+
+    static func fence(for block: Block, in fences: [FenceDescriptor]) -> FenceDescriptor? {
+        guard block.kind == .code, !block.isIndentedCode, block.graphic == nil else { return nil }
+        var lo = 0, hi = fences.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if fences[mid].bodyRange.lowerBound <= block.range.lowerBound { lo = mid + 1 }
+            else { hi = mid }
+        }
+        guard lo > 0 else { return nil }
+        let item = fences[lo - 1]
+        guard block.range.lowerBound >= item.bodyRange.lowerBound,
+              block.range.upperBound <= item.bodyRange.upperBound else { return nil }
+        return item
+    }
+
     private static let maximumCodeLines = 40
     private static let maximumMathBytes = 8_192
     private static let mathDelimiterAllowance = 128
+    // A render candidate can inspect 4 KiB of opening line, then a 32 KiB
+    // Mermaid body and up to 4 KiB of closing line (plus a UTF-8/CRLF probe).
+    // Ordinary fragments, tables and references require less. The scanner
+    // yields between such candidates, not midway through a lookahead probe.
+    private static let fileLookahead = 64 * 1024
 
-    private let source: MarkdownSource
+    private enum Input: Sendable {
+        case memory(MarkdownSource)
+        case file(SourceFile)
+    }
+
+    private struct Window: Sendable {
+        let data: Data
+        let origin: Int
+        var end: Int { origin + data.count }
+
+        func scanEnd(fileLength: Int) -> Int {
+            end == fileLength ? end : max(origin, end - MarkdownScanner.fileLookahead)
+        }
+    }
+
+    /// Borrowed bytes for one attempt; `count` is the real file length, not
+    /// the end of the rolling window. All access remains inside the window.
+    private struct Bytes {
+        let storage: UnsafeRawBufferPointer
+        let origin: Int
+        let count: Int
+        var end: Int { origin + storage.count }
+
+        subscript(_ index: Int) -> UInt8 { storage[index - origin] }
+        subscript(_ range: Range<Int>) -> Slice<UnsafeRawBufferPointer> {
+            storage[(range.lowerBound - origin)..<(range.upperBound - origin)]
+        }
+    }
+
+    private let input: Input
     private let maximumBlockBytes: Int
+    private let limits: IndexLimits?
+    private var window: Window?
+    private var emittedBlocks = 0
+    private var checkedFrontMatter = false
+    private var headingBytes = 0
+    private var referenceBytes = 0
+    private var blockLimit: ScanLimitExceeded?
     private(set) var offset = 0
     private(set) var headings: [String: Int] = [:]
     private(set) var references: [String: String] = [:]
+    private(set) var incompleteMetadata: MetadataLimitHits = []
 
-    private struct Fence {
+    private struct Fence: Sendable {
         let marker: UInt8
         let length: Int
     }
 
-    private enum Mode {
+    private enum Mode: Sendable {
         case paragraph, list, quote, indentedCode
+        case callout(Block.Callout)
         case table(Block.TableHeader)
         case fenced(Fence)
-        case heading(Int)
+        case heading(UInt8)
 
         var kind: Block.Kind {
             switch self {
             case .paragraph: return .paragraph
             case .list: return .list
             case .quote: return .quote
+            case .callout: return .callout
             case .table: return .table
             case .indentedCode, .fenced: return .code
             case .heading(let level): return .heading(level)
@@ -117,7 +296,7 @@ struct MarkdownScanner {
         }
     }
 
-    private struct Continuation {
+    private struct Continuation: Sendable {
         let mode: Mode
         let midLine: Bool
     }
@@ -130,36 +309,117 @@ struct MarkdownScanner {
         var content: Range<Int> { start..<contentEnd }
     }
 
-    private struct GraphicMatch {
+    private struct GraphicMatch: Sendable {
         let range: Range<Int>
         let end: Int
         let lineCount: Int
     }
 
     private var continuation: Continuation?
+    private var skippingFenceInfo: Fence?
     private var slugCounts: [String: Int] = [:]
     // Paragraph interruption and the following next() may inspect the same line.
     // Cache the result (including a failed candidate) without retaining source text.
     private var lastMathProbe: (start: Int, match: GraphicMatch?)?
 
     init(source: MarkdownSource, maximumBlockBytes: Int = Block.maximumBytes) {
-        precondition(maximumBlockBytes >= 64, "Fragments must allow a UTF-8 scalar and structural lookahead")
-        self.source = source
+        // Each counted line costs at least one byte, including a recognized
+        // setext underline. Reserve one count for an underline outside the body.
+        precondition((64..<Block.maximumLineCount).contains(maximumBlockBytes),
+                     "Fragment size must allow structural lookahead and fit the block line count")
+        input = .memory(source)
         self.maximumBlockBytes = maximumBlockBytes
-        // A UTF-8 BOM is not Markdown content. All stored offsets remain source-relative.
-        if source.data.count >= 3 && source.data.prefix(3).elementsEqual([0xEF, 0xBB, 0xBF]) {
-            offset = 3
+        limits = nil
+        skipBOM(in: source.data)
+    }
+
+    init(file: SourceFile, limits: IndexLimits = IndexLimits()) {
+        precondition(limits.blocks >= 0 && limits.headings >= 0 && limits.headingBytes >= 0
+                     && limits.references >= 0 && limits.referenceBytes >= 0 && limits.fences >= 0)
+        input = .file(file)
+        maximumBlockBytes = Block.maximumBytes
+        self.limits = limits
+    }
+
+    private mutating func skipBOM(in data: Data) {
+        // A UTF-8 BOM is not Markdown content. Offsets remain source-relative.
+        if data.prefix(3).elementsEqual([0xEF, 0xBB, 0xBF]) { offset = 3 }
+    }
+
+    /// In-memory scan, returning nil at EOF or cancellation.
+    mutating func next() -> Block? {
+        guard case .memory(let source) = input else {
+            preconditionFailure("Use scanBatch for a file-backed scan")
+        }
+        if Task.isCancelled { return nil }
+        return source.data.withUnsafeBytes { raw in
+            scan(Bytes(storage: raw, origin: 0, count: raw.count), stopAt: raw.count)
         }
     }
 
-    /// Returns nil at EOF or cancellation. A caller that needs to distinguish
-    /// cancellation from EOF should also check Task.isCancelled.
-    mutating func next() -> Block? {
-        if Task.isCancelled { return nil }
-        let data = source.data
-        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            scan(bytes)
+    /// File-backed scan. An empty nonfinal batch consumed source that produced
+    /// no descriptors (for example definitions or blank lines). Work pauses at
+    /// the byte boundary except for one already-started bounded candidate.
+    mutating func scanBatch(maximumBytes: Int, maximumBlocks: Int) throws -> ScanBatch {
+        guard case .file(let file) = input, let limits else {
+            preconditionFailure("Use next for an in-memory scan")
         }
+        precondition(maximumBytes > 0 && maximumBlocks > 0)
+        try Task.checkCancellation()
+        if let blockLimit { throw blockLimit }
+        guard offset < file.length else {
+            try file.validateUnchanged()
+            return ScanBatch(blocks: [], isAtEnd: true, bytesRead: 0)
+        }
+
+        let requestedEnd = offset + min(maximumBytes, file.length - offset,
+                                        SourceFile.maximumReadBytes - Self.fileLookahead)
+        let bytesRead: Int
+        if let window, window.origin <= offset, window.scanEnd(fileLength: file.length) > offset {
+            try file.validateUnchanged()
+            bytesRead = 0
+        } else {
+            bytesRead = try refill(file: file, through: requestedEnd)
+        }
+        let current = window!
+        let stopAt = min(requestedEnd, current.scanEnd(fileLength: file.length))
+        if offset == 0 { skipBOM(in: current.data) }
+        var blocks: [Block] = []
+        current.data.withUnsafeBytes { raw in
+            let bytes = Bytes(storage: raw, origin: current.origin, count: file.length)
+            while offset < stopAt && blocks.count < maximumBlocks {
+                let batchOffset = offset
+                guard let block = scan(bytes, stopAt: stopAt) else { break }
+                guard emittedBlocks < limits.blocks else {
+                    blockLimit = ScanLimitExceeded(limit: limits.blocks, offset: max(batchOffset, block.range.lowerBound))
+                    break
+                }
+                blocks.append(block)
+                emittedBlocks += 1
+            }
+        }
+        try file.validateUnchanged()
+        let isAtEnd = blockLimit == nil && offset == file.length
+        if isAtEnd || blockLimit != nil { window = nil }
+        if blocks.isEmpty, let blockLimit { throw blockLimit }
+        return ScanBatch(blocks: blocks, isAtEnd: isAtEnd, bytesRead: bytesRead)
+    }
+
+    private mutating func refill(file: SourceFile, through scanEnd: Int) throws -> Int {
+        let end = scanEnd + min(Self.fileLookahead, file.length - scanEnd)
+        let carriedEnd: Int
+        var data: Data
+        if let window, window.origin <= offset, offset < window.end {
+            carriedEnd = min(window.end, end)
+            data = window.data.subdata(in: (offset - window.origin)..<(carriedEnd - window.origin))
+        } else {
+            carriedEnd = offset
+            data = Data()
+        }
+        let fresh = try file.read(carriedEnd..<end)
+        if data.isEmpty { data = fresh } else { data.append(fresh) }
+        window = Window(data: data, origin: offset)
+        return fresh.count
     }
 
     static func normalizedLabel(_ label: String) -> String {
@@ -168,9 +428,22 @@ struct MarkdownScanner {
             .folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
 
-    private mutating func scan(_ bytes: UnsafeRawBufferPointer) -> Block? {
-        while offset < bytes.count {
+    private mutating func scan(_ bytes: Bytes, stopAt: Int) -> Block? {
+        while offset < stopAt {
             if Task.isCancelled { return nil }
+            // A fence's info line may span arbitrarily many windows. Preserve
+            // the fence and continue skipping in the next batch without
+            // treating a temporary window edge as the end of the line.
+            if let fence = skippingFenceInfo {
+                let remainder = readLine(bytes, at: offset, budget: maximumBlockBytes)
+                offset = remainder.end
+                if remainder.complete {
+                    skippingFenceInfo = nil
+                    if let i = activeFence { fences[i].bodyRange = offset..<offset }
+                    return scanCode(bytes, fence: fence, isContinuation: false, midLine: false)
+                }
+                continue
+            }
             if let state = continuation {
                 continuation = nil
                 if case .fenced(let fence) = state.mode {
@@ -184,14 +457,19 @@ struct MarkdownScanner {
             }
 
             let line = readLine(bytes, at: offset, budget: maximumBlockBytes)
+            if !checkedFrontMatter {
+                checkedFrontMatter = true
+                if let end = frontMatterEnd(bytes, opening: line) {
+                    offset = end
+                    return Block(range: line.start..<end, kind: .frontMatter)
+                }
+            }
             if isBlank(bytes, line) {
                 offset = line.end
                 continue
             }
             if let definition = referenceDefinition(bytes, line) {
-                if references[definition.label] == nil {
-                    references[definition.label] = definition.destination
-                }
+                indexReference(bytes, label: definition.label, destination: definition.destination)
                 offset = definition.end
                 continue
             }
@@ -201,16 +479,15 @@ struct MarkdownScanner {
                     return emitGraphic(match, kind: kind)
                 }
                 if Task.isCancelled { return nil }
+                // Index only ordinary fenced code; graphics retain their existing path.
+                beginFence(bytes, line, fence)
                 // Skip an unusually long info string in bounded, cancellable steps.
                 offset = line.end
-                var complete = line.complete
-                while !complete && offset < bytes.count {
-                    if Task.isCancelled { return nil }
-                    let remainder = readLine(bytes, at: offset, budget: maximumBlockBytes)
-                    offset = remainder.end
-                    complete = remainder.complete
+                if line.complete {
+                    return scanCode(bytes, fence: fence, isContinuation: false, midLine: false)
                 }
-                return scanCode(bytes, fence: fence, isContinuation: false, midLine: false)
+                skippingFenceInfo = fence
+                continue
             }
             if let match = displayMath(bytes, line) { return emitGraphic(match, kind: .math) }
             if Task.isCancelled { return nil }
@@ -226,7 +503,8 @@ struct MarkdownScanner {
             if indent(bytes, line) >= 4 {
                 mode = .indentedCode
             } else if isQuote(bytes, line) {
-                mode = .quote
+                if let callout = calloutType(bytes, line) { mode = .callout(callout) }
+                else { mode = .quote }
             } else if isList(bytes, line) {
                 mode = .list
             } else if let header = tableHeader(bytes, line) {
@@ -239,13 +517,87 @@ struct MarkdownScanner {
         return nil
     }
 
+    // A front matter probe never exceeds one ordinary fragment, so it remains
+    // inside the scanner's 64 KiB lookahead and falls back without consuming.
+    private func frontMatterEnd(_ bytes: Bytes, opening: Line) -> Int? {
+        guard opening.complete, bytes[opening.content].elementsEqual("---".utf8) else { return nil }
+        var cursor = opening.end, lines = 0, hasKey = false
+        while cursor < bytes.count && cursor - opening.start < maximumBlockBytes && lines < 64 {
+            let line = readLine(bytes, at: cursor, budget: maximumBlockBytes - (cursor - opening.start))
+            guard line.complete else { return nil }
+            if bytes[line.content].elementsEqual("---".utf8) {
+                return hasKey ? line.end : nil
+            }
+            // Require a conservative first mapping key; headings, links and
+            // arbitrary Markdown containing a colon must not hide anchors.
+            if !hasKey && !isBlank(bytes, line) {
+                var i = line.start
+                while i < line.contentEnd {
+                    let c = bytes[i]
+                    guard (65...90).contains(c) || (97...122).contains(c)
+                        || (48...57).contains(c) || c == 95 || c == 45 else { break }
+                    i += 1
+                }
+                guard i > line.start, i < line.contentEnd, bytes[i] == 58,
+                      i + 1 == line.contentEnd || bytes[i + 1] == 32 || bytes[i + 1] == 9 else { return nil }
+                hasKey = true
+            }
+            cursor = line.end
+            lines += 1
+        }
+        return nil
+    }
+
+    private func calloutType(_ bytes: Bytes, _ line: Line) -> Block.Callout? {
+        guard line.complete else { return nil }
+        return Block.Callout(marker: String(decoding: bytes[line.content], as: UTF8.self))
+    }
+
+    private mutating func beginFence(_ bytes: Bytes, _ line: Line, _ fence: Fence) {
+        activeFence = nil
+        let cap = limits?.fences ?? 200_000
+        guard fences.count < cap else { incompleteMetadata.insert(.fences); return }
+        var start = contentStart(bytes, line) + fence.length
+        while start < line.contentEnd && (bytes[start] == 32 || bytes[start] == 9) { start += 1 }
+        var end = start
+        while end < line.contentEnd && bytes[end] != 32 && bytes[end] != 9 && end - start <= 64 { end += 1 }
+        let completeToken = end < line.contentEnd || line.complete
+        let candidate = completeToken && end > start && end - start <= 64
+            ? String(decoding: bytes[start..<end], as: UTF8.self).lowercased() : ""
+        // Static small-string aliases only: unknown tags remain copyable, but
+        // never retain unbounded or heap-backed per-fence language data.
+        let language: String?
+        switch candidate {
+        case "swift": language = "swift"
+        case "python", "py": language = "python"
+        case "javascript", "js": language = "javascript"
+        case "typescript", "ts": language = "typescript"
+        case "json": language = "json"
+        case "bash", "sh", "shell": language = "bash"
+        case "c": language = "c"
+        case "cpp", "c++": language = "cpp"
+        default: language = nil
+        }
+        activeFence = fences.count
+        fences.append(FenceDescriptor(id: line.start, bodyRange: line.end..<line.end,
+                                      language: language, isClosed: false, isComplete: false))
+    }
+
+    private mutating func finishFence(at end: Int, closed: Bool) {
+        guard let i = activeFence else { return }
+        fences[i].bodyRange = fences[i].bodyRange.lowerBound..<end
+        fences[i].isClosed = closed
+        fences[i].isComplete = true
+        activeFence = nil
+    }
+
     private mutating func emitGraphic(_ match: GraphicMatch, kind: GraphicKind) -> Block? {
         guard !Task.isCancelled else { return nil }
         offset = match.end
         return Block(range: match.range, kind: .code, lineCount: match.lineCount, graphic: kind)
     }
 
-    private mutating func scanCode(_ bytes: UnsafeRawBufferPointer, fence: Fence,
+    private mutating func scanCode(_ bytes: Bytes, fence: Fence,
                                    isContinuation: Bool, midLine: Bool) -> Block? {
         let start = offset
         var lineCount = 0
@@ -260,6 +612,7 @@ struct MarkdownScanner {
             if !isMidLine && closingFence(bytes, fullLine, fence) {
                 let contentEnd = offset
                 offset = fullLine.end
+                finishFence(at: contentEnd, closed: true)
                 return Block(range: start..<contentEnd, kind: .code, lineCount: lineCount,
                              isContinuation: isContinuation)
             }
@@ -277,17 +630,22 @@ struct MarkdownScanner {
             if !isMidLine && closingFence(bytes, nextLine, fence) {
                 let contentEnd = offset
                 offset = nextLine.end
+                finishFence(at: contentEnd, closed: true)
                 return Block(range: start..<contentEnd, kind: .code, lineCount: lineCount,
                              isContinuation: isContinuation)
             }
             continuation = Continuation(mode: .fenced(fence), midLine: isMidLine)
+        }
+        if let i = activeFence {
+            fences[i].bodyRange = fences[i].bodyRange.lowerBound..<offset
+            if offset == bytes.count { finishFence(at: offset, closed: false) }
         }
         return Block(range: start..<min(offset, start + maximumBlockBytes), kind: .code,
                      lineCount: lineCount, isContinuation: isContinuation,
                      continues: continuation != nil)
     }
 
-    private mutating func scanOrdinary(_ bytes: UnsafeRawBufferPointer, mode: Mode,
+    private mutating func scanOrdinary(_ bytes: Bytes, mode: Mode,
                                        isContinuation: Bool, midLine: Bool) -> Block? {
         let start = offset
         var lineCount = 0
@@ -338,12 +696,14 @@ struct MarkdownScanner {
         guard !Task.isCancelled else { return nil }
         let indented: Bool
         if case .indentedCode = mode { indented = true } else { indented = false }
+        let callout: Block.Callout?
+        if case .callout(let type) = mode { callout = type } else { callout = nil }
         return Block(range: start..<offset, kind: mode.kind, lineCount: lineCount,
                      isContinuation: isContinuation, continues: continuation != nil,
-                     isIndentedCode: indented, tableHeader: tableHeader)
+                     isIndentedCode: indented, tableHeader: tableHeader, callout: callout)
     }
 
-    private mutating func belongs(_ bytes: UnsafeRawBufferPointer, _ line: Line, to mode: Mode) -> Bool {
+    private mutating func belongs(_ bytes: Bytes, _ line: Line, to mode: Mode) -> Bool {
         if isBlank(bytes, line) { return false }
         switch mode {
         case .paragraph:
@@ -355,8 +715,11 @@ struct MarkdownScanner {
                 && displayMath(bytes, line) == nil
         case .list:
             return isList(bytes, line) || indent(bytes, line) >= 2
-        case .quote:
-            return isQuote(bytes, line)
+        case .quote, .callout:
+            return isQuote(bytes, line) || (indent(bytes, line) < 4 && atxLevel(bytes, line) == nil
+                && openingFence(bytes, line) == nil && !isRule(bytes, line) && !isList(bytes, line)
+                && tableHeader(bytes, line) == nil && referenceDefinition(bytes, line) == nil
+                && displayMath(bytes, line) == nil)
         case .table:
             return containsPipe(bytes, line)
         case .indentedCode:
@@ -368,8 +731,9 @@ struct MarkdownScanner {
         }
     }
 
-    private func readLine(_ bytes: UnsafeRawBufferPointer, at start: Int, budget: Int) -> Line {
-        let limit = min(bytes.count, start + budget)
+    private func readLine(_ bytes: Bytes, at start: Int, budget: Int) -> Line {
+        let limit = start + min(budget, bytes.count - start)
+        assert(start >= bytes.origin && (limit < bytes.end || limit == bytes.count && limit == bytes.end))
         var cursor = start
         while cursor < limit && bytes[cursor] != 10 && bytes[cursor] != 13 { cursor += 1 }
         if cursor < limit {
@@ -400,7 +764,7 @@ struct MarkdownScanner {
         return Line(start: start, contentEnd: boundary, end: boundary, complete: false)
     }
 
-    private func indent(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Int {
+    private func indent(_ bytes: Bytes, _ line: Line) -> Int {
         var cursor = line.start
         var columns = 0
         while cursor < line.contentEnd {
@@ -413,29 +777,29 @@ struct MarkdownScanner {
         return columns
     }
 
-    private func contentStart(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Int {
+    private func contentStart(_ bytes: Bytes, _ line: Line) -> Int {
         var cursor = line.start
         while cursor < line.contentEnd && bytes[cursor] == 32 { cursor += 1 }
         return cursor
     }
 
-    private func isBlank(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Bool {
+    private func isBlank(_ bytes: Bytes, _ line: Line) -> Bool {
         guard line.complete else { return false }
         for byte in bytes[line.content] where byte != 32 && byte != 9 { return false }
         return true
     }
 
-    private func atxLevel(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Int? {
+    private func atxLevel(_ bytes: Bytes, _ line: Line) -> UInt8? {
         guard indent(bytes, line) < 4 else { return nil }
         let start = contentStart(bytes, line)
         var cursor = start
         while cursor < line.contentEnd && bytes[cursor] == 35 && cursor - start < 7 { cursor += 1 }
         let level = cursor - start
         guard (1...6).contains(level), cursor == line.contentEnd || bytes[cursor] == 32 || bytes[cursor] == 9 else { return nil }
-        return level
+        return UInt8(level)
     }
 
-    private func headingText(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Range<Int> {
+    private func headingText(_ bytes: Bytes, _ line: Line) -> Range<Int> {
         var start = contentStart(bytes, line)
         while start < line.contentEnd && bytes[start] == 35 { start += 1 }
         while start < line.contentEnd && (bytes[start] == 32 || bytes[start] == 9) { start += 1 }
@@ -449,7 +813,7 @@ struct MarkdownScanner {
         return start..<end
     }
 
-    private func setextLevel(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Int? {
+    private func setextLevel(_ bytes: Bytes, _ line: Line) -> UInt8? {
         guard line.complete, indent(bytes, line) < 4 else { return nil }
         var cursor = contentStart(bytes, line)
         guard cursor < line.contentEnd, bytes[cursor] == 61 || bytes[cursor] == 45 else { return nil }
@@ -459,7 +823,7 @@ struct MarkdownScanner {
         return cursor == line.contentEnd ? (marker == 61 ? 1 : 2) : nil
     }
 
-    private func isRule(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Bool {
+    private func isRule(_ bytes: Bytes, _ line: Line) -> Bool {
         guard line.complete, indent(bytes, line) < 4 else { return false }
         var marker: UInt8 = 0
         var count = 0
@@ -473,12 +837,12 @@ struct MarkdownScanner {
         return count >= 3
     }
 
-    private func isQuote(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Bool {
+    private func isQuote(_ bytes: Bytes, _ line: Line) -> Bool {
         let start = contentStart(bytes, line)
         return indent(bytes, line) < 4 && start < line.contentEnd && bytes[start] == 62
     }
 
-    private func isList(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Bool {
+    private func isList(_ bytes: Bytes, _ line: Line) -> Bool {
         guard indent(bytes, line) < 4 else { return false }
         var cursor = contentStart(bytes, line)
         guard cursor < line.contentEnd else { return false }
@@ -493,7 +857,7 @@ struct MarkdownScanner {
         return cursor == line.contentEnd || bytes[cursor] == 32 || bytes[cursor] == 9
     }
 
-    private func openingFence(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Fence? {
+    private func openingFence(_ bytes: Bytes, _ line: Line) -> Fence? {
         guard indent(bytes, line) < 4 else { return nil }
         let start = contentStart(bytes, line)
         guard start < line.contentEnd, bytes[start] == 96 || bytes[start] == 126 else { return nil }
@@ -507,7 +871,7 @@ struct MarkdownScanner {
         return Fence(marker: marker, length: cursor - start)
     }
 
-    private func closingFence(_ bytes: UnsafeRawBufferPointer, _ line: Line, _ fence: Fence) -> Bool {
+    private func closingFence(_ bytes: Bytes, _ line: Line, _ fence: Fence) -> Bool {
         guard line.complete, indent(bytes, line) < 4 else { return false }
         let start = contentStart(bytes, line)
         var cursor = start
@@ -517,7 +881,7 @@ struct MarkdownScanner {
         return cursor == line.contentEnd
     }
 
-    private func fencedGraphicKind(_ bytes: UnsafeRawBufferPointer, _ line: Line, _ fence: Fence) -> GraphicKind? {
+    private func fencedGraphicKind(_ bytes: Bytes, _ line: Line, _ fence: Fence) -> GraphicKind? {
         guard line.complete else { return nil }
         var start = contentStart(bytes, line) + fence.length
         while start < line.contentEnd && (bytes[start] == 32 || bytes[start] == 9) { start += 1 }
@@ -527,20 +891,20 @@ struct MarkdownScanner {
         return nil
     }
 
-    private func trimmedEnd(_ bytes: UnsafeRawBufferPointer, from start: Int, to end: Int) -> Int {
+    private func trimmedEnd(_ bytes: Bytes, from start: Int, to end: Int) -> Int {
         var cursor = end
         while cursor > start && (bytes[cursor - 1] == 32 || bytes[cursor - 1] == 9) { cursor -= 1 }
         return cursor
     }
 
-    private func displayOpeningEnd(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Int? {
+    private func displayOpeningEnd(_ bytes: Bytes, _ line: Line) -> Int? {
         guard indent(bytes, line) < 4 else { return nil }
         let start = contentStart(bytes, line)
         guard line.contentEnd - start >= 2, bytes[start] == 36, bytes[start + 1] == 36 else { return nil }
         return start + 2
     }
 
-    private mutating func displayMath(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> GraphicMatch? {
+    private mutating func displayMath(_ bytes: Bytes, _ line: Line) -> GraphicMatch? {
         guard let start = displayOpeningEnd(bytes, line) else { return nil }
         if let probe = lastMathProbe, probe.start == line.start { return probe.match }
         let match = matchDisplayMath(bytes, line, bodyStart: start)
@@ -548,7 +912,7 @@ struct MarkdownScanner {
         return match
     }
 
-    private func matchDisplayMath(_ bytes: UnsafeRawBufferPointer, _ line: Line, bodyStart: Int) -> GraphicMatch? {
+    private func matchDisplayMath(_ bytes: Bytes, _ line: Line, bodyStart: Int) -> GraphicMatch? {
         guard !Task.isCancelled else { return nil }
         let budget = Self.maximumMathBytes + Self.mathDelimiterAllowance
         let fullLine = line.complete ? line : readLine(bytes, at: line.start, budget: budget)
@@ -576,7 +940,7 @@ struct MarkdownScanner {
         return nil
     }
 
-    private func closedGraphic(_ bytes: UnsafeRawBufferPointer, bodyStart: Int,
+    private func closedGraphic(_ bytes: Bytes, bodyStart: Int,
                                kind: GraphicKind, fence: Fence?) -> GraphicMatch? {
         let byteCap = kind == .mermaid ? 32_768 : Self.maximumMathBytes
         let lineCap = kind == .mermaid ? 256 : 128
@@ -608,11 +972,32 @@ struct MarkdownScanner {
         return nil
     }
 
-    private func containsPipe(_ bytes: UnsafeRawBufferPointer, _ line: Line) -> Bool {
-        bytes[line.content].contains(124)
+    private func containsPipe(_ bytes: Bytes, _ line: Line) -> Bool {
+        var cursor = line.start
+        while cursor < line.contentEnd {
+            if bytes[cursor] == 92 && cursor + 1 < line.contentEnd { cursor += 2; continue }
+            if bytes[cursor] == 124 { return true }
+            cursor += 1
+        }
+        return false
     }
 
-    private func tableHeader(_ bytes: UnsafeRawBufferPointer, _ title: Line) -> Block.TableHeader? {
+    private func tableColumns(_ bytes: Bytes, _ line: Line) -> Int {
+        var start = contentStart(bytes, line)
+        let end = trimmedEnd(bytes, from: start, to: line.contentEnd)
+        if start < end && bytes[start] == 124 { start += 1 }
+        var count = 1, cursor = start, lastWasSeparator = false
+        while cursor < end {
+            if bytes[cursor] == 92 && cursor + 1 < end { cursor += 2; lastWasSeparator = false; continue }
+            if bytes[cursor] == 124 { count += 1; lastWasSeparator = true }
+            else { lastWasSeparator = false }
+            cursor += 1
+        }
+        if lastWasSeparator { count -= 1 }
+        return count
+    }
+
+    private func tableHeader(_ bytes: Bytes, _ title: Line) -> Block.TableHeader? {
         guard title.complete, title.end < bytes.count, containsPipe(bytes, title) else { return nil }
         let line = readLine(bytes, at: title.end, budget: maximumBlockBytes)
         guard line.complete, indent(bytes, line) < 4, line.end - title.start <= maximumBlockBytes else { return nil }
@@ -633,11 +1018,20 @@ struct MarkdownScanner {
             cursor += 1
             while cursor < line.contentEnd && (bytes[cursor] == 32 || bytes[cursor] == 9) { cursor += 1 }
         }
-        guard cells > 0, containsPipe(bytes, line) else { return nil }
+        guard cells > 0, containsPipe(bytes, line), tableColumns(bytes, title) == cells else { return nil }
         return Block.TableHeader(range: title.start..<line.end, columns: cells)
     }
 
-    private mutating func indexHeading(_ bytes: UnsafeRawBufferPointer, range: Range<Int>, offset: Int) {
+    private mutating func indexHeading(_ bytes: Bytes, range: Range<Int>, offset: Int) {
+        guard !incompleteMetadata.contains(.headings) else { return }
+        if let limits {
+            // Do not publish an anchor for an extra block that cannot be kept.
+            guard emittedBlocks < limits.blocks else { return }
+            guard headings.count < limits.headings else {
+                incompleteMetadata.insert(.headings)
+                return
+            }
+        }
         let title = String(decoding: bytes[range], as: UTF8.self).lowercased()
         var slug = ""
         // GitHub-like slugs, intentionally not a promise of GitHub's full inline
@@ -651,14 +1045,40 @@ struct MarkdownScanner {
         }
         while slug.hasSuffix("-") { slug.removeLast() }
         let base = slug
-        var count = slugCounts[base, default: 0]
+        var count = slugCounts[base] ?? 0
         while headings[slug] != nil { count += 1; slug = "\(base)-\(count)" }
+        if let limits {
+            let newBytes = slug.utf8.count + (slugCounts[base] == nil ? base.utf8.count : 0)
+            guard newBytes <= limits.headingBytes - headingBytes else {
+                incompleteMetadata.insert(.headings)
+                return
+            }
+            headingBytes += newBytes
+        }
         slugCounts[base] = count
         headings[slug] = offset
     }
 
-    private func referenceDefinition(_ bytes: UnsafeRawBufferPointer, _ line: Line)
-        -> (label: String, destination: String, end: Int)? {
+    private mutating func indexReference(_ bytes: Bytes, label: String, destination: Range<Int>) {
+        guard !incompleteMetadata.contains(.references), references[label] == nil else { return }
+        if let limits, references.count >= limits.references {
+            incompleteMetadata.insert(.references)
+            return
+        }
+        let value = String(decoding: bytes[destination], as: UTF8.self)
+        if let limits {
+            let newBytes = label.utf8.count + value.utf8.count
+            guard newBytes <= limits.referenceBytes - referenceBytes else {
+                incompleteMetadata.insert(.references)
+                return
+            }
+            referenceBytes += newBytes
+        }
+        references[label] = value
+    }
+
+    private func referenceDefinition(_ bytes: Bytes, _ line: Line)
+        -> (label: String, destination: Range<Int>, end: Int)? {
         guard line.complete, indent(bytes, line) < 4 else { return nil }
         var cursor = contentStart(bytes, line)
         guard cursor < line.contentEnd && bytes[cursor] == 91 else { return nil }
@@ -699,11 +1119,11 @@ struct MarkdownScanner {
                 end = titleLine.end
             }
         }
-        return (label, destination.value, end)
+        return (label, destination.range, end)
     }
 
-    private func parseDestination(_ bytes: UnsafeRawBufferPointer, from start: Int, end: Int)
-        -> (value: String, end: Int)? {
+    private func parseDestination(_ bytes: Bytes, from start: Int, end: Int)
+        -> (range: Range<Int>, end: Int)? {
         guard start < end else { return nil }
         var cursor = start
         let angle = bytes[cursor] == 60
@@ -725,14 +1145,14 @@ struct MarkdownScanner {
             cursor += 1
         }
         guard angle ? (cursor < end && bytes[cursor] == 62) : (depth == 0 && cursor > start) else { return nil }
-        let value = String(decoding: bytes[valueStart..<cursor], as: UTF8.self)
+        let range = valueStart..<cursor
         if angle { cursor += 1 }
         // Title must be separated by whitespace from the destination.
         guard cursor == end || bytes[cursor] == 32 || bytes[cursor] == 9 else { return nil }
-        return (value, cursor)
+        return (range, cursor)
     }
 
-    private func validTitle(_ bytes: UnsafeRawBufferPointer, from start: Int, end: Int) -> Bool {
+    private func validTitle(_ bytes: Bytes, from start: Int, end: Int) -> Bool {
         guard start < end else { return false }
         let opener = bytes[start]
         guard opener == 34 || opener == 39 || opener == 40 else { return false }
