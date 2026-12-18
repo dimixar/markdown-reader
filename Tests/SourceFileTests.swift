@@ -10,6 +10,7 @@ extension ReaderTests {
             blockStorage()
             try sourceScanParity(root)
             try sourceScanBoundaries(root)
+            try invisiblePrefixes(root)
             try sourceScanLimits(root)
             try await sourceReadSafety(root)
         }.value
@@ -194,6 +195,39 @@ extension ReaderTests {
                     precondition(String(data: fragment.data, encoding: .utf8) != nil)
                 } else if block.isContinuation {
                     precondition(parsed.tableRows.first?.map { $0.map(\.text).joined() } == ["next", "okay", "3"])
+                }
+            }
+        }
+    }
+
+    private static func invisiblePrefixes(_ root: URL) throws {
+        let chunk = 128 * 1024
+        let duplicate = "[d]: /" + String(repeating: "x", count: 25) + "\n"
+        // Both runs end at exact batch boundaries. The next batch must reuse
+        // the prior lookahead, not restart the scan or reset the metadata cap.
+        for row in ["\r\n", duplicate] {
+            let definitions = row == duplicate
+            let prefix = String(repeating: row, count: 3 * chunk / row.utf8.count)
+            let invisible = definitions ? prefix + "[D]: /ignored\n[e]: /excess\n" : prefix
+            for tail in ["", "# Visible\n"] {
+                let url = root.appendingPathComponent("invisible.md")
+                try Data((invisible + tail).utf8).write(to: url)
+                let file = try SourceFile(url: url)
+                var scanner = MarkdownScanner(file: file, limits: .init(blocks: 1, references: 1))
+                let first = try scanner.scanBatch(maximumBytes: chunk, maximumBlocks: 96)
+                precondition(first.blocks.isEmpty && !first.isAtEnd)
+                precondition(scanner.offset == chunk && scanner.incompleteMetadata.isEmpty)
+                precondition(first.bytesRead == chunk + 64 * 1024)
+                let final = try scanner.scanBatch(maximumBytes: 512 * 1024, maximumBlocks: 96)
+                precondition(final.isAtEnd && scanner.offset == file.length)
+                precondition(first.bytesRead + final.bytesRead == file.length)
+                precondition(final.blocks.map(\.kind) == (tail.isEmpty ? [] : [.heading(1)]))
+                precondition(scanner.headings["visible"] == (tail.isEmpty ? nil : invisible.utf8.count))
+                if definitions {
+                    precondition(scanner.references == ["d": "/" + String(repeating: "x", count: 25)])
+                    precondition(scanner.incompleteMetadata == [.references])
+                } else {
+                    precondition(scanner.references.isEmpty && scanner.incompleteMetadata.isEmpty)
                 }
             }
         }

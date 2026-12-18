@@ -1,5 +1,16 @@
 import AppKit
 
+/// Hold the final handoff, not the scanner or first paint. Releasing before
+/// the producer gets here also works, with no delay assumptions in the test.
+private func publicationGate() -> (wait: @Sendable () async -> Void, release: () -> Void) {
+    let (stream, continuation) = AsyncStream<Void>.makeStream()
+    let wait: @Sendable () async -> Void = {
+        var iterator = stream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+    return (wait, { continuation.finish() })
+}
+
 @MainActor
 func testViewportScheduling() async throws {
     let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -52,6 +63,18 @@ func testViewportScheduling() async throws {
     try await reader.load(url)
     precondition(visible("First visible") && reader.isIndexComplete && message == nil)
 
+    // The discovery handoff must preserve early definitions and distinguish
+    // true all-invisible EOF from a late first readable block.
+    let definitions = "[doc]: /first\n" + String(repeating: "[doc]: /later\n", count: 10_000)
+    try Data(definitions.utf8).write(to: url)
+    try await reader.load(url)
+    precondition(reader.isIndexComplete && page.subviews.isEmpty && message?.contains("no visible") == true)
+    try Data((definitions + blanks + "[Late][doc]\n").utf8).write(to: url)
+    try await reader.load(url)
+    let late = page.subviews.first?.subviews.first as? NSTextView
+    precondition(reader.isIndexComplete && visible("Late") && message == nil)
+    precondition((late?.textStorage?.attribute(.link, at: 0, effectiveRange: nil) as? URL)?.path == "/first")
+
     let code = "```swift\n" + String(repeating: "let number = 1\n", count: 80) + "```\n\n"
     let prose = String(repeating: "A **short** paragraph.\n\n", count: 4_000)
     let title = "# Boundary\n\n"
@@ -69,6 +92,41 @@ func testViewportScheduling() async throws {
     let initialTop = scroll.frame.maxY
     try await waitFor { reader.isIndexComplete && covered() && message == nil }
     precondition(visible("Boundary") && scroll.frame.maxY == initialTop && viewport.minY == 0)
+
+    // A programmatic adjustment must not cancel a queued fragment. An actual
+    // user gesture or legacy wheel movement on this scroll view must win.
+    try Data((blanks + title + prose + "# Tail\n").utf8).write(to: url)
+    let intents: [Notification.Name?] = [nil, NSScrollView.willStartLiveScrollNotification,
+                                         NSScrollView.didLiveScrollNotification]
+    for intent in intents {
+        let gate = publicationGate()
+        try await reader.load(url, beforeIndexPublication: gate.wait)
+        precondition(visible("Boundary") && !reader.isIndexComplete)
+        reader.jump(to: "superseded")
+        reader.jump(to: "tail")
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 600))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        if let intent { NotificationCenter.default.post(name: intent, object: scroll) }
+        precondition(message == nil)
+        gate.release()
+        try await waitFor { reader.isIndexComplete && covered() }
+        if intent == nil {
+            precondition(visible("Tail"))
+        } else {
+            precondition(!visible("Tail") && viewport.minY > 0 && viewport.minY < page.frame.height / 2)
+        }
+        precondition(message == nil)
+    }
+    let miss = publicationGate()
+    try await reader.load(url, beforeIndexPublication: miss.wait)
+    reader.jump(to: "absent")
+    precondition(!reader.isIndexComplete && message == nil)
+    let originalY = viewport.minY
+    miss.release()
+    try await waitFor { reader.isIndexComplete && message != nil }
+    precondition(message?.contains("not found") == true && viewport.minY == originalY && visible("Boundary"))
+    reader.jump(to: "boundary")
+    precondition(message == nil)
 
     let document = code + prose + code + "# Middle\n\n" + prose + "# End\n"
     try Data(document.utf8).write(to: url)
@@ -160,9 +218,16 @@ func testViewportScheduling() async throws {
     try await reader.load(url, limits: .init(headings: 1, references: 0))
     precondition(reader.isIndexComplete && visible("Body") && visible("Second") && reopen().isEmpty)
     precondition(message?.contains("headings") == true && message?.contains("reference links") == true)
+    let warning = message
+    reader.jump(to: "second")
+    precondition(message?.contains("unavailable") == true && message?.contains("reference links") == true)
+    reader.jump(to: "first")
+    precondition(message == warning)
     try await reader.load(url, limits: .init(blocks: 2))
     try await waitFor { message?.contains("limit") == true }
     precondition(!reader.isIndexComplete && visible("Second") && !visible("Body") && reopen().isEmpty)
+    reader.jump(to: "beyond-the-limit")
+    precondition(message?.contains("unavailable") == true && message?.contains("limit") == true)
     reader.cancel()
     precondition(message == nil && page.subviews.isEmpty && !reader.isIndexComplete)
 

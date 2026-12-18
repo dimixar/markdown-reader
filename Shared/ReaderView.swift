@@ -9,22 +9,33 @@ private final class Page: NSView {
 /// for at most the in-flight work, not for cancelled queued preparations.
 /// The utility indexer is separate and checks cancellation between batches.
 private actor ViewportWorker {
-    typealias Prefix = (SourceFile, MarkdownScanner, [Block], Bool)
+    typealias Prefix = (file: SourceFile, scanner: MarkdownScanner, blocks: [Block], atEnd: Bool)
 
     func open(_ url: URL, limits: MarkdownScanner.IndexLimits, width: CGFloat,
               size: CGFloat, height: CGFloat, captureParentIdentity: Bool) throws -> Prefix {
         try Task.checkCancellation()
         let file = try SourceFile(url: url, captureParentIdentity: captureParentIdentity)
-        var scanner = MarkdownScanner(file: file, limits: limits)
-        // Blank lines and definitions can fill a whole batch. Continue on
-        // this worker until there's something to show, or actual EOF.
+        return try prefix(file, from: MarkdownScanner(file: file, limits: limits), width: width,
+                          size: size, height: height, discovering: false)
+    }
+
+    func prefix(_ file: SourceFile, from initial: MarkdownScanner, width: CGFloat, size: CGFloat,
+                height: CGFloat, discovering: Bool) throws -> Prefix {
+        var scanner = initial
+        // Foreground: one 128 KiB batch plus at most one short-prefix read
+        // below. Even counting 64 KiB lookahead per read this is ≤384 KiB.
+        // Only a utility task may loop over empty, non-final batches.
+        let budget = (discovering ? 512 : 128) * 1024
         while true {
             try Task.checkCancellation()
             let batch = try autoreleasepool {
-                try scanner.scanBatch(maximumBytes: 128 * 1024, maximumBlocks: 96)
+                try scanner.scanBatch(maximumBytes: budget, maximumBlocks: 96)
             }
             if batch.isAtEnd { return (file, scanner, batch.blocks, true) }
-            if batch.blocks.isEmpty { continue }
+            if batch.blocks.isEmpty {
+                if discovering { continue }
+                return (file, scanner, [], false)
+            }
             // A window can end just after the first real paragraph. Give
             // a short prefix one more bounded read, never a full scan.
             if batch.blocks.count < 96, BlockLayout(blocks: batch.blocks, width: width, fontSize: size).height < height {
@@ -73,6 +84,9 @@ final class ReaderView: NSView, NSTextViewDelegate {
     private let scroll = NSScrollView()
     private let page = Page()
     private let notice = NSTextField(wrappingLabelWithString: "")
+    private var persistentNotice: String?
+    private var navigationFeedback: Task<Void, Never>?
+    private var headingIndexLimited = false
     private let margin: CGFloat = 32
     private var fontSize: CGFloat = 17
     private var columnWidth: CGFloat { max(64, min(scroll.contentSize.width - 48, 740)) }
@@ -120,6 +134,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
     private var parsed: [Int: ParsedBlock] = [:]
     private let worker = ViewportWorker()
     private var opening: Task<ViewportWorker.Prefix, Error>?
+    private var stopDiscovery: (() -> Void)?
     private var indexing: Task<Void, Never>?
     private var rendering: Task<Void, Error>?
     private var settling: Task<Void, Never>?
@@ -148,6 +163,11 @@ final class ReaderView: NSView, NSTextViewDelegate {
         scroll.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled(_:)),
             name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        // Live scroll notifications describe user input, unlike bounds changes
+        // from layout, a heading seek, or a programmatic clip-view adjustment.
+        for name in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didLiveScrollNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(userScrolled(_:)), name: name, object: scroll)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic view") }
@@ -157,6 +177,9 @@ final class ReaderView: NSView, NSTextViewDelegate {
         documentFailed = false
         opening?.cancel()
         opening = nil
+        stopDiscovery?()
+        stopDiscovery = nil
+        headingIndexLimited = false
         movement = 0
         indexing?.cancel()
         indexing = nil
@@ -186,7 +209,8 @@ final class ReaderView: NSView, NSTextViewDelegate {
         position(scrollY: 0)
     }
 
-    func load(_ url: URL, limits: MarkdownScanner.IndexLimits = .init()) async throws {
+    func load(_ url: URL, limits: MarkdownScanner.IndexLimits = .init(),
+              beforeIndexPublication: (@Sendable () async -> Void)? = nil) async throws {
         try Task.checkCancellation()
         cancel()
         let token = generation
@@ -198,11 +222,17 @@ final class ReaderView: NSView, NSTextViewDelegate {
         }
         self.opening = opening
         do {
-            let (file, scanner, prefix, atEnd) = try await withTaskCancellationHandler {
+            var result = try await withTaskCancellationHandler {
                 try await opening.value
             } onCancel: { opening.cancel() }
             try Task.checkCancellation()
             guard generation == token else { throw CancellationError() }
+            if result.blocks.isEmpty && !result.atEnd {
+                result = try await discover(result, generation: token)
+                try Task.checkCancellation()
+                guard generation == token else { throw CancellationError() }
+            }
+            let (file, scanner, prefix, atEnd) = result
             fileURL = url
             source = file
             if host == .application {
@@ -238,8 +268,10 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 if heights.height + 2 * margin < scroll.contentView.bounds.height {
                     showIndexStatus(scanner.incompleteMetadata, discovering: true)
                 }
-                continueIndex(scanner, fileLength: file.length, blockLimit: limits.blocks, generation: token)
-            } else if let anchor = pendingAnchor { jump(to: anchor) }
+                continueIndex(scanner, fileLength: file.length, blockLimit: limits.blocks, generation: token,
+                              beforePublication: beforeIndexPublication)
+            }
+            if let anchor = pendingAnchor { jump(to: anchor) }
             viewportChanged()
         } catch {
             guard generation == token else { throw CancellationError() }
@@ -253,7 +285,42 @@ final class ReaderView: NSView, NSTextViewDelegate {
         }
     }
 
-    private func continueIndex(_ scanner: MarkdownScanner, fileLength: Int, blockLimit: Int, generation token: Int) {
+    /// Keep the host's load pending until real content or EOF. Waiting on the
+    /// worker's Task.value would promote the entire search to opening priority.
+    /// A one-result stream avoids that priority donation; cancellation closes
+    /// the wait even if a synchronous file read is still unwinding on the lane.
+    private func discover(_ initial: ViewportWorker.Prefix, generation token: Int) async throws -> ViewportWorker.Prefix {
+        let (file, scanner, _, _) = initial
+        let width = columnWidth, size = fontSize, height = scroll.contentView.bounds.height
+        let (stream, continuation) = AsyncThrowingStream<ViewportWorker.Prefix, Error>.makeStream()
+        let producer = Task.detached(priority: .utility) { [worker] in
+            do {
+                let result = try await worker.prefix(file, from: scanner, width: width, size: size,
+                                                     height: height, discovering: true)
+                try Task.checkCancellation()
+                continuation.yield(result)
+                continuation.finish()
+            } catch { continuation.finish(throwing: error) }
+        }
+        continuation.onTermination = { _ in producer.cancel() }
+        stopDiscovery = { continuation.finish(throwing: CancellationError()) }
+        let feedback = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self, self.generation == token, self.stopDiscovery != nil else { return }
+            showNotice("Looking for readable content…")
+        }
+        defer {
+            feedback.cancel()
+            producer.cancel()
+            if generation == token { stopDiscovery = nil }
+        }
+        var iterator = stream.makeAsyncIterator()
+        guard let result = try await iterator.next() else { throw CancellationError() }
+        return result
+    }
+
+    private func continueIndex(_ scanner: MarkdownScanner, fileLength: Int, blockLimit: Int, generation token: Int,
+                               beforePublication: (@Sendable () async -> Void)?) {
         let width = columnWidth, size = fontSize, prefix = blocks
         indexing = Task.detached(priority: .utility) { [weak self] in
             var rest = scanner
@@ -288,6 +355,8 @@ final class ReaderView: NSView, NSTextViewDelegate {
             // Publish once. Sharing the growing array or heading dictionaries
             // with the main actor per batch would force repeated full copies.
             let layout = BlockLayout(blocks: all, width: width, fontSize: size)
+            // Offscreen tests can hold back publication until early rendering finishes.
+            if !Task.isCancelled { await beforePublication?() }
             guard !Task.isCancelled else { return }
             await self?.finishIndex(all, layout: layout, headings: rest.headings,
                                     references: rest.references, fences: rest.fences, metadata: rest.incompleteMetadata,
@@ -346,6 +415,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
 
     private func showIndexStatus(_ metadata: MarkdownScanner.MetadataLimitHits,
                                  limit: MarkdownScanner.ScanLimitExceeded? = nil, discovering: Bool = false) {
+        headingIndexLimited = limit != nil || metadata.contains(.headings)
         var messages: [String] = []
         if discovering { messages.append("Looking for more content…") }
         if let limit { messages.append(limit.localizedDescription) }
@@ -357,6 +427,13 @@ final class ReaderView: NSView, NSTextViewDelegate {
     }
 
     private func showNotice(_ message: String?) {
+        navigationFeedback?.cancel()
+        navigationFeedback = nil
+        persistentNotice = message
+        displayNotice(message)
+    }
+
+    private func displayNotice(_ message: String?) {
         notice.stringValue = message ?? ""
         notice.setAccessibilityLabel(message)
         notice.isHidden = message == nil
@@ -379,12 +456,30 @@ final class ReaderView: NSView, NSTextViewDelegate {
         if scroll.frame != content { scroll.frame = content }
     }
 
+    private func headingUnavailable() {
+        guard source != nil else { return }
+        let message = headingIndexLimited
+            ? "This heading is unavailable in the limited preview."
+            : "Heading not found in this document."
+        displayNotice([persistentNotice, message].compactMap { $0 }.joined(separator: "\n"))
+        NSAccessibility.post(element: notice, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        let token = generation
+        navigationFeedback = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self, self.generation == token else { return }
+            showNotice(persistentNotice)
+        }
+    }
+
     func jump(to fragment: String) {
+        if navigationFeedback != nil { showNotice(persistentNotice) }
         pendingAnchor = nil
         jumpAnchor = nil
         guard !fragment.isEmpty else { position(scrollY: 0); viewportChanged(); return }
         guard let offset = headings[fragment.lowercased()] else {
             if indexing != nil || opening != nil { pendingAnchor = fragment }
+            else { headingUnavailable() }
             return
         }
         var lo = 0, hi = blocks.count
@@ -392,11 +487,10 @@ final class ReaderView: NSView, NSTextViewDelegate {
             let mid = lo + (hi - lo) / 2
             if blocks[mid].range.upperBound <= offset { lo = mid + 1 } else { hi = mid }
         }
-        if lo < blocks.count {
-            jumpAnchor = lo
-            position(scrollY: heights.top(of: lo))
-            viewportChanged()
-        }
+        guard lo < blocks.count else { headingUnavailable(); return }
+        jumpAnchor = lo
+        position(scrollY: heights.top(of: lo))
+        viewportChanged()
     }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
@@ -493,6 +587,10 @@ final class ReaderView: NSView, NSTextViewDelegate {
         super.layout()
         layoutNotice()
         viewportChanged()
+    }
+
+    @objc private func userScrolled(_ notification: Notification) {
+        if !isPositioning { pendingAnchor = nil }
     }
 
     @objc private func scrolled(_ notification: Notification) {
