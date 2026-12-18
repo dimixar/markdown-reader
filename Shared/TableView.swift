@@ -427,6 +427,9 @@ private final class TableGrid: NSView, NSViewToolTipOwner {
             ready = prepared
             text = adopted
         } else {
+            // Standalone test grids may omit worker preparation. A failed
+            // handoff from the reader would put the entire grid on main.
+            assert(prepared == nil, "Mismatched or already consumed table handoff")
             ready = PreparedTable.build(parsed, width: width, size: size, widths: widths,
                                         usesEqualDefaults: usesEqualDefaults, isContinuation: isContinuation)
             text = ready.handoff.take()!

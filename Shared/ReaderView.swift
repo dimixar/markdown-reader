@@ -4,6 +4,53 @@ private final class Page: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// One foreground lane per reader, including across reloads. Synchronous
+/// TextKit calls and system reads can't be interrupted. A replacement waits
+/// for at most the in-flight work, not for cancelled queued preparations.
+/// The utility indexer is separate and checks cancellation between batches.
+private actor ViewportWorker {
+    typealias Prefix = (SourceFile, MarkdownScanner, [Block], Bool)
+
+    func open(_ url: URL, limits: MarkdownScanner.IndexLimits, width: CGFloat,
+              size: CGFloat, height: CGFloat) throws -> Prefix {
+        try Task.checkCancellation()
+        let file = try SourceFile(url: url)
+        var scanner = MarkdownScanner(file: file, limits: limits)
+        // Blank lines and definitions can fill a whole batch. Continue on
+        // this worker until there's something to show, or actual EOF.
+        while true {
+            try Task.checkCancellation()
+            let batch = try autoreleasepool {
+                try scanner.scanBatch(maximumBytes: 128 * 1024, maximumBlocks: 96)
+            }
+            if batch.isAtEnd { return (file, scanner, batch.blocks, true) }
+            if batch.blocks.isEmpty { continue }
+            // A window can end just after the first real paragraph. Give
+            // a short prefix one more bounded read, never a full scan.
+            if batch.blocks.count < 96, BlockLayout(blocks: batch.blocks, width: width, fontSize: size).height < height {
+                do {
+                    let extra = try scanner.scanBatch(maximumBytes: 128 * 1024, maximumBlocks: 96 - batch.blocks.count)
+                    return (file, scanner, batch.blocks + extra.blocks, extra.isAtEnd)
+                } catch is MarkdownScanner.ScanLimitExceeded {
+                    // The sticky limit is handled by the index continuation.
+                }
+            }
+            return (file, scanner, batch.blocks, false)
+        }
+    }
+
+    func prepare(_ requests: [BlockPreparation], source: SourceFile,
+                 definitions: [String: String]) throws -> [BlockPreparation.Output] {
+        try requests.map { request in
+            try Task.checkCancellation()
+            return try autoreleasepool {
+                let fragment = try source.fragment(for: request.block)
+                return request.prepare(source: fragment, definitions: definitions)
+            }
+        }
+    }
+}
+
 /// The two hosts share everything up to following an external link. Quick Look
 /// never needs to open the containing application or call NSWorkspace.
 @MainActor
@@ -11,6 +58,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
     var onOpenLink: ((URL) -> Void)?
     private let scroll = NSScrollView()
     private let page = Page()
+    private let notice = NSTextField(wrappingLabelWithString: "")
     private let margin: CGFloat = 32
     private var fontSize: CGFloat = 17
     private var columnWidth: CGFloat { max(64, min(scroll.contentSize.width - 48, 740)) }
@@ -31,22 +79,30 @@ final class ReaderView: NSView, NSTextViewDelegate {
         }
     }
     private var fileURL: URL?
-    private var source: MarkdownSource?
+    private var source: SourceFile?
+    /// True only when the layout through EOF has been published, not on a safety limit.
+    private(set) var isIndexComplete = false
     private var blocks: [Block] = []
     private var heights = BlockLayout()
     private var headings: [String: Int] = [:]
     private var references: [String: String] = [:]
     private var pendingAnchor: String?
+    private var jumpAnchor: Int?
     private var rendered: [Int: BlockView] = [:]
+    // Per presentation, bounded independently of document size. No source,
+    // attributed storage, layout manager or rendered graphic is pooled.
+    private var textViews: [ReaderTextView] = []
     private let graphics = GraphicPipeline()
     private var preview: GraphicPreview?
     private weak var previousResponder: NSResponder?
     private var dark: Bool { effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
     private var lastDark = false
     private var parsed: [Int: ParsedBlock] = [:]
-    private var opening: Task<(MarkdownSource, MarkdownScanner, [Block]), Error>?
+    private let worker = ViewportWorker()
+    private var opening: Task<ViewportWorker.Prefix, Error>?
     private var indexing: Task<Void, Never>?
-    private var rendering: Task<Void, Never>?
+    private var rendering: Task<Void, Error>?
+    private var settling: Task<Void, Never>?
     private var generation = 0
     private var isPositioning = false
     private var previousY: CGFloat = 0
@@ -61,6 +117,9 @@ final class ReaderView: NSView, NSTextViewDelegate {
         scroll.horizontalScrollElasticity = .none
         scroll.documentView = page
         addSubview(scroll)
+        notice.isHidden = true
+        notice.alignment = .center
+        addSubview(notice)
         scroll.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled(_:)),
             name: NSView.boundsDidChangeNotification, object: scroll.contentView)
@@ -77,8 +136,13 @@ final class ReaderView: NSView, NSTextViewDelegate {
         indexing = nil
         rendering?.cancel()
         rendering = nil
+        settling?.cancel()
+        settling = nil
         pendingAnchor = nil
+        jumpAnchor = nil
         source = nil
+        fileURL = nil
+        isIndexComplete = false
         closePreview()
         resizingTable = nil
         blocks = []
@@ -88,69 +152,117 @@ final class ReaderView: NSView, NSTextViewDelegate {
         tableWidths = [:]
         parsed = [:]
         clearViews()
+        showNotice(nil)
+        position(scrollY: 0)
     }
 
-    func load(_ url: URL) async throws {
+    func load(_ url: URL, limits: MarkdownScanner.IndexLimits = .init()) async throws {
+        try Task.checkCancellation()
         cancel()
         let token = generation
-        let opening = Task.detached(priority: .userInitiated) {
-            let data = try Data(contentsOf: url)
-            try Task.checkCancellation()
-            let source = MarkdownSource(data: data)
-            var scanner = MarkdownScanner(source: source)
-            var prefix: [Block] = []
-            // Bound first paint independently of total file size. Only source
-            // ranges are collected here; no inline parsing or text layout.
-            while prefix.count < 96, let block = scanner.next() { prefix.append(block) }
-            try Task.checkCancellation()
-            return (source, scanner, prefix)
+        let width = columnWidth, size = fontSize, height = scroll.contentView.bounds.height
+        let opening = Task(priority: .userInitiated) { [worker] in
+            try await worker.open(url, limits: limits, width: width, size: size, height: height)
         }
         self.opening = opening
-        defer { if token == generation { self.opening = nil } }
-        let (source, scanner, prefix) = try await withTaskCancellationHandler {
-            try await opening.value
-        } onCancel: { opening.cancel() }
-        try Task.checkCancellation()
-        guard generation == token else { throw CancellationError() }
-        fileURL = url
-        self.source = source
-        lastWidth = columnWidth
-        lastTableWidth = tableWidth
-        lastDark = dark
-        blocks = prefix
-        headings = scanner.headings
-        references = scanner.references
-        heights = BlockLayout(blocks: prefix, width: columnWidth, fontSize: fontSize)
-        position(scrollY: 0)
-        if prefix.count == 96 {
-            let width = columnWidth, size = fontSize
-            indexing = Task.detached(priority: .utility) { [weak self] in
-                var rest = scanner
-                var all = prefix
-                while let block = rest.next() { all.append(block) }
-                guard !Task.isCancelled else { return }
-                let layout = BlockLayout(blocks: all, width: width, fontSize: size)
-                guard !Task.isCancelled else { return }
-                await self?.finishIndex(all, layout: layout, headings: rest.headings,
-                                        references: rest.references, generation: token)
-            }
+        do {
+            let (file, scanner, prefix, atEnd) = try await withTaskCancellationHandler {
+                try await opening.value
+            } onCancel: { opening.cancel() }
+            try Task.checkCancellation()
+            guard generation == token else { throw CancellationError() }
+            fileURL = url
+            source = file
+            blocks = prefix
+            headings = scanner.headings
+            references = scanner.references
+            showIndexStatus(scanner.incompleteMetadata)
+            lastWidth = columnWidth
+            lastTableWidth = tableWidth
+            lastDark = dark
+            heights = BlockLayout(blocks: blocks, width: columnWidth, fontSize: fontSize)
+            isIndexComplete = atEnd
+            position(scrollY: 0)
+
+            // Both hosts can show the measured, readable prefix without waiting
+            // for the rest of the index, overscan or graphics.
+            let initial = Task { try await self.fillViewport(firstPaint: true) }
+            rendering = initial
+            try await withTaskCancellationHandler {
+                try await initial.value
+            } onCancel: { initial.cancel() }
+            try Task.checkCancellation()
+            guard generation == token else { throw CancellationError() }
+            self.opening = nil
+            rendering = nil
+            if !atEnd {
+                // A long invisible run after a short title can outlast both
+                // bootstrap reads. Don't present this as a complete viewport.
+                if heights.height + 2 * margin < scroll.contentView.bounds.height {
+                    showIndexStatus(scanner.incompleteMetadata, discovering: true)
+                }
+                continueIndex(scanner, fileLength: file.length, blockLimit: limits.blocks, generation: token)
+            } else if let anchor = pendingAnchor { jump(to: anchor) }
+            viewportChanged()
+        } catch {
+            guard generation == token else { throw CancellationError() }
+            cancel()
+            throw error
         }
-        viewportChanged()
-        // Quick Look should dismiss its spinner once the first viewport is ready,
-        // without waiting for indexing the rest of the document.
-        await rendering?.value
-        try Task.checkCancellation()
-        guard generation == token else { throw CancellationError() }
+    }
+
+    private func continueIndex(_ scanner: MarkdownScanner, fileLength: Int, blockLimit: Int, generation token: Int) {
+        let width = columnWidth, size = fontSize, prefix = blocks
+        indexing = Task.detached(priority: .utility) { [weak self] in
+            var rest = scanner
+            var all = prefix
+            var sampled = false
+            var limit: MarkdownScanner.ScanLimitExceeded?
+            do {
+                while true {
+                    try Task.checkCancellation()
+                    let batch = try autoreleasepool {
+                        try rest.scanBatch(maximumBytes: 512 * 1024, maximumBlocks: 4_096)
+                    }
+                    all.append(contentsOf: batch.blocks)
+                    if batch.isAtEnd { break }
+                    if !sampled && rest.offset >= 512 * 1024 {
+                        // One density sample avoids repeatedly growing and copying
+                        // large descriptor arrays. Never reserve past the normal cap.
+                        sampled = true
+                        let cap = min(blockLimit, MarkdownScanner.IndexLimits().blocks)
+                        let forecast = Double(all.count) * 1.125 * Double(fileLength) / Double(rest.offset)
+                        all.reserveCapacity(Int(min(Double(cap), forecast)))
+                    }
+                }
+            } catch let error as MarkdownScanner.ScanLimitExceeded {
+                // All batches returned before the limit were validated and safe.
+                limit = error
+            } catch {
+                if !Task.isCancelled { await self?.readFailed(generation: token) }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            // Publish once. Sharing the growing array or heading dictionaries
+            // with the main actor per batch would force repeated full copies.
+            let layout = BlockLayout(blocks: all, width: width, fontSize: size)
+            guard !Task.isCancelled else { return }
+            await self?.finishIndex(all, layout: layout, headings: rest.headings,
+                                    references: rest.references, metadata: rest.incompleteMetadata,
+                                    limit: limit, generation: token)
+        }
     }
 
     private func finishIndex(_ all: [Block], layout: consuming BlockLayout, headings: [String: Int],
-                             references: [String: String], generation: Int) {
+                             references: [String: String],
+                             metadata: MarkdownScanner.MetadataLimitHits,
+                             limit: MarkdownScanner.ScanLimitExceeded?, generation: Int) {
         guard generation == self.generation else { return }
         indexing = nil
         self.headings = headings
         blocks = all
-        // The small prefix may already contain measurements. Preserve these so
-        // the scrollbar grows without moving what the reader is looking at.
+        // Preserve prefix measurements so an expanding scrollbar doesn't move
+        // what the reader is looking at.
         var updated = consume layout
         for i in 0..<heights.count { updated.measure(i, height: heights.top(of: i + 1) - heights.top(of: i)) }
         heights = updated
@@ -159,16 +271,59 @@ final class ReaderView: NSView, NSTextViewDelegate {
             // Keep the old view on screen until the resolved text is ready.
             parsed = parsed.filter { !$0.value.mayUseReferences }
         }
+        showIndexStatus(metadata, limit: limit)
         position(scrollY: scroll.contentView.bounds.minY)
+        isIndexComplete = limit == nil
         if let anchor = pendingAnchor { jump(to: anchor) }
         viewportChanged()
     }
 
+    private func readFailed(generation token: Int) {
+        guard generation == token else { return }
+        cancel()
+        showNotice("This file changed or could no longer be read. Reopen it to try again.")
+    }
+
+    private func showIndexStatus(_ metadata: MarkdownScanner.MetadataLimitHits,
+                                 limit: MarkdownScanner.ScanLimitExceeded? = nil, discovering: Bool = false) {
+        var messages: [String] = []
+        if discovering { messages.append("Looking for more content…") }
+        if let limit { messages.append(limit.localizedDescription) }
+        if metadata.contains(.headings) { messages.append("Some headings couldn’t be indexed.") }
+        if metadata.contains(.references) { messages.append("Some reference links couldn’t be indexed.") }
+        if blocks.isEmpty { messages.append("This document has no visible content.") }
+        showNotice(messages.isEmpty ? nil : messages.joined(separator: " "))
+    }
+
+    private func showNotice(_ message: String?) {
+        notice.stringValue = message ?? ""
+        notice.setAccessibilityLabel(message)
+        notice.isHidden = message == nil
+        layoutNotice()
+    }
+
+    // Keep warnings visible even at the end of the document without covering text.
+    private func layoutNotice() {
+        var content = bounds
+        if !notice.isHidden {
+            let width = max(1, bounds.width - 32)
+            let size = notice.sizeThatFits(NSSize(width: width, height: .greatestFiniteMagnitude))
+            // Reserve space below the page, keeping its top stationary as a
+            // transient discovery notice arrives and leaves.
+            let inset = min(content.height, ceil(size.height) + 16)
+            content.origin.y += inset
+            content.size.height -= inset
+            notice.frame = NSRect(x: 16, y: 8, width: width, height: ceil(size.height))
+        }
+        if scroll.frame != content { scroll.frame = content }
+    }
+
     func jump(to fragment: String) {
         pendingAnchor = nil
+        jumpAnchor = nil
         guard !fragment.isEmpty else { position(scrollY: 0); viewportChanged(); return }
         guard let offset = headings[fragment.lowercased()] else {
-            if indexing != nil { pendingAnchor = fragment }
+            if indexing != nil || opening != nil { pendingAnchor = fragment }
             return
         }
         var lo = 0, hi = blocks.count
@@ -177,6 +332,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
             if blocks[mid].range.upperBound <= offset { lo = mid + 1 } else { hi = mid }
         }
         if lo < blocks.count {
+            jumpAnchor = lo
             position(scrollY: heights.top(of: lo))
             viewportChanged()
         }
@@ -238,6 +394,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
 
     private func clearViews() {
         graphics.reset()
+        textViews.removeAll()
         for view in rendered.values { view.removeFromSuperview() }
         rendered.removeAll()
     }
@@ -249,6 +406,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
 
     override func layout() {
         super.layout()
+        layoutNotice()
         viewportChanged()
     }
 
@@ -256,18 +414,43 @@ final class ReaderView: NSView, NSTextViewDelegate {
         guard !isPositioning else { return }
         let y = scroll.contentView.bounds.minY
         movement = y - previousY
+        if movement != 0 { jumpAnchor = nil }
         previousY = y
+        if source != nil && abs(movement) > max(48, scroll.contentView.bounds.height * 0.35) {
+            // During a fling the next viewport can be pages away. Keep nearby
+            // mounts for reversals, but spend the frame only on visible work.
+            settling?.cancel()
+            let token = generation
+            settling = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(45))
+                guard !Task.isCancelled, let self, self.generation == token else { return }
+                settling = nil
+                movement = 0
+                viewportChanged()
+            }
+        }
         viewportChanged()
     }
 
     private func viewportChanged() {
-        guard !isPositioning, source != nil, rendering == nil, preview == nil else { return }
+        guard !isPositioning, source != nil, opening == nil, rendering == nil, preview == nil else { return }
         let token = generation
         rendering = Task { [weak self] in
-            guard let self else { return }
-            await fillViewport()
+            guard let self, token == self.generation else { return }
+            do { try await fillViewport(firstPaint: false) }
+            catch {
+                if !Task.isCancelled { readFailed(generation: token) }
+            }
             if generation == token { rendering = nil }
         }
+    }
+
+    private var visible: Range<Int> {
+        guard !blocks.isEmpty else { return 0..<0 }
+        let bounds = scroll.contentView.bounds
+        let first = heights.index(at: bounds.minY - margin)
+        let last = heights.index(at: (bounds.maxY - margin).nextDown)
+        return first..<(max(first, last) + 1)
     }
 
     private var demand: Range<Int> {
@@ -280,11 +463,18 @@ final class ReaderView: NSView, NSTextViewDelegate {
     /// this generation. If the top cuts through a placeholder being replaced,
     /// anchor the next stable, visible paragraph instead of the disappearing box.
     private func preservingPosition(replacing changed: Set<Int>, _ update: () -> Void) {
+        // A seek leaves a margin of the previous block in view. Anchoring that
+        // block instead of the destination can push the heading off screen.
+        if let jumpAnchor {
+            update()
+            position(scrollY: heights.top(of: jumpAnchor))
+            return
+        }
         let bounds = scroll.contentView.bounds
         let first = heights.index(at: bounds.minY - margin)
         var anchor = first
-        if changed.contains(first), blocks[first].graphic != nil,
-           bounds.minY > margin + heights.top(of: first) {
+        let replacingGraphic = changed.contains(first) && blocks[first].graphic != nil
+        if replacingGraphic, bounds.minY > margin + heights.top(of: first) {
             var next = first + 1
             while next < blocks.count && margin + heights.top(of: next) < bounds.maxY {
                 if !changed.contains(next), let view = rendered[next], !view.awaitingGraphic {
@@ -295,17 +485,51 @@ final class ReaderView: NSView, NSTextViewDelegate {
             }
         }
         let offset = bounds.minY - heights.top(of: anchor)
+        let atEnd = bounds.minY > 0 && bounds.maxY >= page.frame.height - 1
         update()
+        if atEnd {
+            position(scrollY: heights.height + 2 * margin - bounds.height)
+            return
+        }
         var y = heights.top(of: anchor) + offset
-        if first == anchor, changed.contains(first), blocks[first].graphic != nil {
+        if first == anchor, replacingGraphic {
             // If there is no other visible content, don't scroll past the new graphic.
             y = min(y, margin + heights.top(of: first + 1) - 24)
         }
         position(scrollY: y)
     }
 
-    private func fillViewport() async {
+    private func startGraphic(_ i: Int) {
+        guard let content = parsed[i] else { return }
+        graphics.start(i, parsed: content, kind: blocks[i].graphic, width: columnWidth,
+                       size: fontSize, dark: lastDark) { [weak self] in self?.viewportChanged() }
+    }
+
+    /// Display placeholders leave a blank area; inline equations already have
+    /// readable TeX. Both take precedence over a speculative neighbor, even
+    /// during a fling. The independent graphic worker can overlap text prep.
+    private func startVisibleGraphic(in viewport: Range<Int>) {
+        if let active = graphics.activeIndex, viewport.contains(active), blocks[active].graphic != nil { return }
+        func pending(_ i: Int) -> Bool {
+            rendered[i]?.awaitingGraphic == true && rendered[i]?.hasSelection != true
+                && !graphics.hasResult(i) && parsed[i] != nil
+        }
+        let display = viewport.first { blocks[$0].graphic != nil && pending($0) }
+        // Avoid launching a synchronous inline render immediately before a
+        // known display candidate gets its first view in the next batch.
+        if display == nil && viewport.contains(where: { blocks[$0].graphic != nil && rendered[$0] == nil }) { return }
+        guard let i = display ?? viewport.first(where: pending) else { return }
+        if let active = graphics.activeIndex {
+            if viewport.contains(active) && display == nil { return }
+            graphics.cancelActive()
+        }
+        startGraphic(i)
+    }
+
+    private func fillViewport(firstPaint: Bool) async throws {
         guard let source else { return }
+        // One batch at a time even across fast scroll reversals. Re-evaluate
+        // coverage after every handoff: a measurement can expose more content.
         while !Task.isCancelled && preview == nil {
             let textChanged = columnWidth != lastWidth
             let tablesChanged = tableWidth != lastTableWidth
@@ -313,13 +537,24 @@ final class ReaderView: NSView, NSTextViewDelegate {
             lastWidth = columnWidth
             lastTableWidth = tableWidth
             lastDark = dark
-            if textChanged || appearanceChanged { graphics.reset() }
-            let wanted = demand
-            if let i = graphics.activeIndex, !wanted.contains(i) { graphics.cancelActive() }
+            if textChanged || appearanceChanged {
+                graphics.reset()
+                textViews.removeAll()
+            }
+            let viewport = visible
+            let retained = firstPaint ? viewport : demand
+            let wanted = settling == nil ? retained : viewport
+            if let i = graphics.activeIndex,
+               !retained.contains(i) {
+                graphics.cancelActive()
+            }
             for (i, view) in rendered {
                 let changed = blocks[i].kind == .table ? tablesChanged : textChanged
                 let recolor = appearanceChanged && (blocks[i].graphic != nil || parsed[i]?.hasInlineMath == true)
-                if !wanted.contains(i) || changed || recolor {
+                if !retained.contains(i) || changed || recolor {
+                    if !textChanged && !appearanceChanged, textViews.count < 12, let text = view.detachTextView() {
+                        textViews.append(text)
+                    }
                     view.removeFromSuperview()
                     rendered[i] = nil
                 }
@@ -328,30 +563,36 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 parsed = parsed.filter { wanted.lowerBound - 24 <= $0.key && $0.key < wanted.upperBound + 24 }
             }
 
-            let bounds = scroll.contentView.bounds
-            let first = heights.index(at: bounds.minY - margin)
-            let last = heights.index(at: bounds.maxY - margin)
-            func priority(_ i: Int) -> Int {
-                if (first...last).contains(i) { return i - first }
-                return last - first + 2 * min(abs(i - first), abs(i - last)) + (i < first ? 1 : 0)
-            }
-            let missing = wanted.filter { i in
-                guard let view = rendered[i], parsed[i] != nil else { return true }
-                return view.awaitingGraphic && graphics.hasResult(i) && !view.hasSelection
-            }
-            if missing.isEmpty {
-                position(scrollY: bounds.minY)
-                // Never await a diagram or a typesetter here. In particular,
-                // Quick Look can dismiss its spinner with placeholders visible.
-                if graphics.activeIndex == nil,
-                   let i = wanted.filter({ rendered[$0]?.awaitingGraphic == true && !graphics.hasResult($0) })
-                    .min(by: { priority($0) < priority($1) }), let content = parsed[i] {
-                    graphics.start(i, parsed: content, kind: blocks[i].graphic, width: columnWidth,
-                                   size: fontSize, dark: lastDark) { [weak self] in self?.viewportChanged() }
+            // Fill visible holes before replacing placeholders or preparing
+            // any neighbor. Never put prefetch in the same worker batch.
+            var ordered = viewport.filter { rendered[$0] == nil }
+            if ordered.isEmpty && !firstPaint {
+                let first = viewport.lowerBound, last = viewport.upperBound - 1
+                func priority(_ i: Int) -> Int {
+                    if viewport.contains(i) {
+                        return i - first - (blocks[i].graphic == nil ? 0 : viewport.count)
+                    }
+                    let trailing = movement < 0 ? i > last : i < first
+                    return viewport.count + 2 * min(abs(i - first), abs(i - last)) + (trailing ? 1 : 0)
                 }
+                ordered = wanted.filter { i in
+                    guard let view = rendered[i] else { return true }
+                    guard !view.hasSelection, parsed[i] == nil || (view.awaitingGraphic && graphics.hasResult(i)) else { return false }
+                    return true
+                }.sorted { priority($0) < priority($1) }
+
+                startVisibleGraphic(in: viewport)
+                if ordered.isEmpty, graphics.activeIndex == nil, settling == nil,
+                   let i = wanted.filter({ !viewport.contains($0) && rendered[$0]?.awaitingGraphic == true
+                       && rendered[$0]?.hasSelection != true
+                       && !graphics.hasResult($0) }).min(by: { priority($0) < priority($1) }) {
+                    startGraphic(i)
+                }
+            }
+            if ordered.isEmpty {
+                position(scrollY: scroll.contentView.bounds.minY)
                 return
             }
-            let ordered = missing.sorted { priority($0) < priority($1) }
             // Dense units finish independently; never hold text behind a whole
             // batch of table layouts. Re-read demand after each worker handoff.
             var requests: [BlockPreparation] = []
@@ -366,30 +607,31 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 if dense { break }
             }
             let definitions = references
-            let worker = Task.detached(priority: .userInitiated) { [requests] in
-                requests.compactMap { request in
-                    Task.isCancelled ? nil : autoreleasepool { request.prepare(source: source, definitions: definitions) }
-                }
-            }
-            let output = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            let output = try await worker.prepare(requests, source: source, definitions: definitions)
             guard !Task.isCancelled, preview == nil else { return }
             guard references.count == definitions.count, columnWidth == lastWidth, tableWidth == lastTableWidth,
                   fontSize == requests.first?.size, dark == lastDark else { continue }
-            let current = demand
-            for item in output { parsed[item.request.index] = item.parsed }
+            let currentVisible = visible
+            let needsCoverage = currentVisible.contains { rendered[$0] == nil }
+            let current = firstPaint || needsCoverage || settling != nil ? currentVisible : demand
             let relevant = output.filter { item in
                 let request = item.request
                 let widths = request.block.tableHeader.flatMap { tableWidths[$0.range.lowerBound] }
                 return current.contains(request.index) && widths == request.widths
-                    && !(rendered[request.index]?.hasSelection == true && request.graphic != nil)
+                    && rendered[request.index]?.hasSelection != true
             }
+            if relevant.isEmpty { continue }
             let deadline = ContinuousClock.now.advanced(by: .milliseconds(4))
             preservingPosition(replacing: Set(relevant.map { $0.request.index })) {
                 for item in relevant {
+                    parsed[item.request.index] = item.parsed
                     install(item)
                     if ContinuousClock.now >= deadline { break }
                 }
             }
+            // Do not wait for the remaining visible holes, or for the
+            // overscan timer, once a placeholder is mounted and positioned.
+            if !firstPaint { startVisibleGraphic(in: visible) }
             await Task.yield()
         }
     }
@@ -398,9 +640,11 @@ final class ReaderView: NSView, NSTextViewDelegate {
         let request = item.request
         let i = request.index
         let block = request.block
+        assert(item.parsed.tableRows.isEmpty || item.table != nil, "Missing worker-prepared grid")
         let view = BlockView(block: block, parsed: item.parsed, width: request.width, size: request.size,
-                             delegate: self, tableWidths: request.widths, prepared: item.table, code: item.code,
-                             graphic: request.graphic, placeholderHeight: heights.top(of: i + 1) - heights.top(of: i))
+                             delegate: self, tableWidths: request.widths, prepared: item.table, textLayout: item.textLayout,
+                             graphic: request.graphic, placeholderHeight: heights.top(of: i + 1) - heights.top(of: i),
+                             reusing: { self.textViews.popLast() })
         view.onExpand = { [weak self] image in self?.showPreview(image) }
         if let id = block.tableHeader?.range.lowerBound {
             view.tableView?.resizingEnabled = resizingTable == id
@@ -416,9 +660,13 @@ final class ReaderView: NSView, NSTextViewDelegate {
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-        guard let text = notification.object as? NSTextView, text.selectedRange().length == 0,
-              (text.superview as? BlockView)?.awaitingGraphic == true else { return }
-        viewportChanged()
+        guard let text = notification.object as? NSTextView, text.selectedRange().length == 0 else { return }
+        if let view = text.superview as? BlockView {
+            if view.awaitingGraphic || rendered.contains(where: { $0.value === view && parsed[$0.key] == nil }) {
+                viewportChanged()
+            }
+            return
+        }
     }
 
     private func resizeTable(_ id: Int, widths: [CGFloat]?, from origin: Int) {

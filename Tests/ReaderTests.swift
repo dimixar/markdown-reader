@@ -11,8 +11,11 @@ struct ReaderTests {
         testReferenceExpansionBudget()
         testTableParsing()
         _ = NSApplication.shared
+        await testPreparedText()
+        await testTextViewReuse()
         try await testTableLayout()
         try await testViewport()
+        try await testViewportScheduling()
         try await testGraphicIntegration()
         testGraphicViews()
         testTableInteraction()
@@ -104,6 +107,102 @@ struct ReaderTests {
         let other = ParsedBlock(mixedBlock, source: MarkdownSource(data: Data(mixed.utf8)), references: destinations)
         precondition(other.spans.map(\.text).joined().hasSuffix("[big] small"))
         precondition(other.spans.last?.link?.absoluteString == prefix + "ok")
+    }
+
+    @MainActor private static func testPreparedText() async {
+        let owner = ReaderView(frame: .zero)
+        for (markdown, expected) in [("# Caption", "Caption"),
+                                     ("**_Café_** العربية 翻訳 🧭", "Café العربية 翻訳 🧭"),
+                                     ("[ref]: https://example.org/doc\n\n[reference][ref]", "reference"),
+                                     ("<https://example.org/doc>", "https://example.org/doc"),
+                                     ("**Bold** _italic_ `code` [jump](#caption) 👩🏽‍💻", "Bold italic code jump 👩🏽‍💻"),
+                                     ("> A long line with a soft break\n> and a follow-up.", "A long line with a soft break and a follow-up.")] {
+            let item = await Task.detached {
+                let source = MarkdownSource(data: Data(markdown.utf8))
+                var scanner = MarkdownScanner(source: source)
+                let request = BlockPreparation(index: 0, block: scanner.next()!, cached: nil, width: 168,
+                                               size: 17, widths: nil, graphic: nil)
+                return request.prepare(source: source, definitions: scanner.references)
+            }.value
+            let prepared = item.textLayout!
+            let view = BlockView(block: item.request.block, parsed: item.parsed, width: 168,
+                                 size: 17, delegate: owner, textLayout: prepared)
+            let text = view.subviews.first as! NSTextView
+            precondition(text.delegate === owner && text.isSelectable && !text.isEditable && text.string == expected)
+            let container = text.textContainer!
+            let layout = text.layoutManager!
+            precondition(!layout.backgroundLayoutEnabled && text.frame.width == prepared.style.innerWidth)
+            precondition(layout.usedRect(for: container).height <= text.frame.height)
+            if expected == "reference" || expected.hasPrefix("https:") {
+                let link = text.textStorage?.attribute(.link, at: 0, effectiveRange: nil) as? URL
+                precondition(link?.absoluteString == "https://example.org/doc")
+                precondition(text.linkTextAttributes?[.cursor] as? NSCursor == NSCursor.pointingHand)
+            } else if expected.contains("jump") {
+                let range = (expected as NSString).range(of: "jump")
+                let link = text.textStorage?.attribute(.link, at: range.location, effectiveRange: nil) as? URL
+                precondition(link?.relativeString == "#caption")
+                text.setSelectedRange(range)
+                precondition(view.hasSelection && text.selectedRange() == range)
+            }
+        }
+    }
+
+    @MainActor private static func testTextViewReuse() async {
+        let owner = ReaderView(frame: .zero)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 250, height: 100),
+                              styleMask: .borderless, backing: .buffered, defer: true)
+        var shell: ReaderTextView?
+        weak var previousStorage: NSTextStorage?
+        for i in 0..<18 {
+            let linked = i % 3 == 2
+            let expected = i % 3 == 0 ? String(repeating: "Café 🧭 翻訳 ", count: 15) : "short \(i)"
+            let block = Block(range: 0..<expected.utf8.count, kind: i % 3 == 0 ? .code : .paragraph)
+            let prepared = await Task.detached {
+                var span = ParsedBlock.Span(text: expected)
+                if linked { span.link = URL(string: "https://example.org/\(i)") }
+                return PreparedText([span], block: block, width: 168, size: 17)
+            }.value
+            autoreleasepool {
+                precondition(previousStorage == nil, "A recycled view retained old storage")
+                let text = prepared.makeView(delegate: owner, reusing: { shell })
+                if let shell { precondition((text === shell) == !linked) }
+                let container = text.textContainer!
+                let storage = text.textStorage!
+                let layout = text.layoutManager!
+                precondition(container.textView === text && layout.textStorage === storage)
+                precondition(text.string == expected && text.delegate === owner)
+                precondition(text.selectedRange() == NSRange(location: 0, length: 0))
+                precondition((storage.attribute(.link, at: 0, effectiveRange: nil) != nil) == linked)
+                precondition(text.frame.width == prepared.style.innerWidth && text.isSelectable && !text.isEditable)
+                let image = NSImage(size: text.frame.size)
+                image.lockFocus()
+                text.draw(text.bounds)
+                image.unlockFocus()
+                precondition(layout.usedRect(for: container).height <= text.frame.height)
+                precondition((text.frame.height > 100) == (i % 3 == 0))
+                if linked {
+                    precondition(prepared.detachView() == nil, "Linked text cannot enter a plain shell pool")
+                    return
+                }
+                text.setSelectedRange(NSRange(location: 0, length: 2))
+                precondition(prepared.detachView() == nil, "Never recycle a selected view")
+                text.setSelectedRange(NSRange(location: 2, length: 0))
+                if i == 16 {
+                    window.contentView?.addSubview(text)
+                    precondition(window.makeFirstResponder(text) && window.firstResponder === text)
+                    precondition(prepared.detachView() == nil)
+                    window.makeFirstResponder(nil)
+                    text.removeFromSuperview()
+                    precondition(prepared.detachView() == nil, "Previously focused views must retire")
+                    shell = nil
+                    return
+                }
+                previousStorage = storage
+                shell = prepared.detachView()
+                precondition(shell === text && text.delegate == nil && container.textView == nil)
+                precondition(text.textContainer == nil && text.superview == nil)
+            }
+        }
     }
 
     /// Run real TextKit layout without opening a window, changing a default, or

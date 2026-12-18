@@ -135,6 +135,13 @@ func testTableLayout() async throws {
     let long = "| Key | Value |\n| --- | --- |\n" + String(repeating: "| ID | Text |\n", count: 120)
     try Data(long.utf8).write(to: url)
     try await reader.load(url)
+    // The first fragment is taller than the viewport. The next one must
+    // arrive as asynchronous overscan, not delay the first readable table.
+    precondition(page.subviews.count == 1 && currentTable()!.frame.height > reader.bounds.height)
+    for _ in 0..<200 {
+        if page.subviews.count >= 2 { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
     let fragments = page.subviews.compactMap { ($0 as? BlockView)?.tableView }
     precondition(fragments.count >= 2 && fragments.allSatisfy { !$0.resizingEnabled })
     let buttons = fragments.flatMap { $0.subviews.first!.subviews }.compactMap { $0 as? NSButton }

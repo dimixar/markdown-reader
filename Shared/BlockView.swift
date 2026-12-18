@@ -16,14 +16,14 @@ final class EquationAttachment: NSTextAttachment {
     required init?(coder: NSCoder) { return nil }
 }
 
-/// Prose uses TextKit 2. Code and tables adopt worker-prepared TextKit stacks;
-/// a finished display graphic needs just an image and a native expand button.
+/// Adopt measured text and tables. Only the inline equation path needs to
+/// create NSTextAttachments and perform its final TextKit 2 layout here.
 final class BlockView: NSView {
     private let kind: Block.Kind
     private let panel: NSRect
     private var calloutTint: NSColor?
     private(set) var tableView: TableView?
-    private var codeLayout: PreparedCode?
+    private var preparedText: PreparedText?
     private(set) var graphicView: GraphicView?
     private(set) var awaitingGraphic = false
     var hasSelection: Bool { ((subviews.first as? NSTextView)?.selectedRange().length ?? 0) > 0 }
@@ -31,12 +31,19 @@ final class BlockView: NSView {
     var onTableResize: (([CGFloat]?) -> Void)?
     override var isFlipped: Bool { true }
 
+    /// Only the worker-prepared native text path can yield an empty shell.
+    func detachTextView() -> ReaderTextView? {
+        guard kind != .table else { return nil }
+        return preparedText?.detachView()
+    }
+
     init(block: Block, parsed: ParsedBlock, width: CGFloat, size: CGFloat, delegate: NSTextViewDelegate,
-         tableWidths: [CGFloat]? = nil, prepared: PreparedTable? = nil, code: PreparedCode? = nil,
-         graphic: GraphicResult? = nil, placeholderHeight: CGFloat = 140) {
+         tableWidths: [CGFloat]? = nil, prepared: PreparedTable? = nil, textLayout: PreparedText? = nil,
+         graphic: GraphicResult? = nil, placeholderHeight: CGFloat = 140,
+         reusing takeView: (() -> ReaderTextView?)? = nil) {
         kind = block.kind
         awaitingGraphic = (block.graphic != nil || parsed.hasInlineMath) && graphic == nil
-        if block.graphic != nil, code == nil {
+        if block.graphic != nil, textLayout == nil {
             let image: RenderedGraphic?
             if case .display(let value) = graphic { image = value } else { image = nil }
             let content = GraphicView(width: width, graphic: image, placeholderHeight: placeholderHeight)
@@ -69,12 +76,12 @@ final class BlockView: NSView {
             super.init(frame: NSRect(x: 0, y: 0, width: width, height: 24))
             return
         }
-        let style = BlockTextStyle(block: block, width: width, size: size)
+        let style = textLayout?.style ?? BlockTextStyle(block: block, width: width, size: size)
         let text: NSTextView
         let height: CGFloat
-        if let code {
-            codeLayout = code
-            text = code.makeView()
+        if let textLayout {
+            preparedText = textLayout
+            text = textLayout.makeView(delegate: delegate, reusing: takeView)
             height = text.frame.height
         } else {
             var equations: [String: RenderedGraphic] = [:]

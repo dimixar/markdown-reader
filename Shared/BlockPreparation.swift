@@ -1,23 +1,49 @@
 import AppKit
 
+/// A read-only view which has ever participated in a focus or mouse interaction
+/// is retired normally. In particular a context menu may outlive its view.
+final class ReaderTextView: NSTextView {
+    private var interacted = false
+
+    override func becomeFirstResponder() -> Bool {
+        interacted = true
+        return super.becomeFirstResponder()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        interacted = true
+        super.mouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        interacted = true
+        return super.menu(for: event)
+    }
+
+    var canRecycle: Bool {
+        !interacted && window?.firstResponder !== self && !isAccessibilityFocused()
+            && !hasMarkedText() && selectedRanges.count == 1 && selectedRange().length == 0
+    }
+}
+
 /// TextKit 1 permits worker layout on a completely detached, single-owner
 /// stack. No view is attached until the worker returns; after that only the
 /// main actor can access it. The view owner also retains the text storage.
-final class PreparedCode: @unchecked Sendable {
+final class PreparedText: @unchecked Sendable {
+    let style: BlockTextStyle
+    private let hasLinks: Bool
     private let storage: NSTextStorage
     private let container: NSTextContainer
     private let frame: NSRect
 
-    init(_ text: String, width: CGFloat, size: CGFloat) {
-        let font = NSFont.monospacedSystemFont(ofSize: size * 0.85, weight: .regular)
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = round(font.pointSize * 0.26)
-        style.paragraphSpacing = 3
-        storage = NSTextStorage(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor,
-                                                          .paragraphStyle: style])
+    init(_ spans: [ParsedBlock.Span], block: Block, width: CGFloat, size: CGFloat) {
+        style = BlockTextStyle(block: block, width: width, size: size)
+        hasLinks = spans.contains { $0.link != nil }
+        let content = TextRuns.styled(spans, font: style.font, color: style.color)
+        storage = NSTextStorage(attributedString: content)
         let layout = NSLayoutManager()
         layout.backgroundLayoutEnabled = false
-        let inner = max(24, width - 32)
+        let inner = style.innerWidth
         container = NSTextContainer(size: NSSize(width: inner, height: .greatestFiniteMagnitude))
         container.widthTracksTextView = false
         container.heightTracksTextView = false
@@ -25,17 +51,46 @@ final class PreparedCode: @unchecked Sendable {
         storage.addLayoutManager(layout)
         layout.addTextContainer(container)
         layout.ensureLayout(for: container)
-        let height = max(ceil(layout.usedRect(for: container).height), ceil(font.pointSize * 1.3))
+        let height = max(ceil(layout.usedRect(for: container).height), ceil(style.font.pointSize * 1.3))
         frame = NSRect(x: 0, y: 0, width: inner, height: height)
     }
 
-    @MainActor func makeView() -> NSTextView {
+    @MainActor func detachView() -> ReaderTextView? {
+        guard !hasLinks, let text = container.textView as? ReaderTextView, text.canRecycle else { return nil }
+        text.delegate = nil
+        text.removeFromSuperview()
+        // Detach via the container. replaceTextContainer would instead carry
+        // the old layout manager and storage over to the next fragment.
+        container.textView = nil
+        guard text.textContainer == nil, container.textView == nil else { return nil }
+        return text
+    }
+
+    @MainActor func makeView(delegate: NSTextViewDelegate, reusing takeView: (() -> ReaderTextView?)? = nil) -> NSTextView {
         precondition(container.textView == nil)
-        let text = NSTextView(frame: frame, textContainer: container)
+        let text: ReaderTextView
+        if !hasLinks, let reused = takeView?(), reused.textContainer == nil {
+            container.textView = reused
+            guard container.textView === reused, reused.textContainer === container,
+                  reused.textStorage === storage else {
+                container.textView = nil
+                return makeView(delegate: delegate)
+            }
+            text = reused
+            text.frame = frame
+            text.setSelectedRange(NSRange(location: 0, length: 0))
+        } else {
+            text = ReaderTextView(frame: frame, textContainer: container)
+        }
         text.isEditable = false
         text.isSelectable = true
         text.drawsBackground = false
         text.isVerticallyResizable = false
+        text.isHorizontallyResizable = false
+        text.delegate = delegate
+        if hasLinks {
+            text.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
+        }
         text.textContainerInset = .zero
         return text
     }
@@ -55,7 +110,7 @@ struct BlockPreparation: Sendable {
         let request: BlockPreparation
         let parsed: ParsedBlock
         var table: PreparedTable?
-        var code: PreparedCode?
+        var textLayout: PreparedText?
     }
 
     func prepare(source: MarkdownSource, definitions: [String: String]) -> Output {
@@ -69,13 +124,15 @@ struct BlockPreparation: Sendable {
                 var fallback = parsed
                 fallback.tableRows = []
                 fallback.spans = [.init(text: source.text(block))]
-                return Output(request: self, parsed: fallback)
+                let text = PreparedText(fallback.spans, block: block, width: width, size: size)
+                return Output(request: self, parsed: fallback, textLayout: text)
             }
-        } else if block.kind == .code {
+        } else if block.kind != .rule {
             if block.graphic != nil {
                 guard case .source = graphic else { return result }
             }
-            result.code = PreparedCode(parsed.spans.first?.text ?? "", width: width, size: size)
+            if case .inline(let images) = graphic, !images.isEmpty { return result }
+            result.textLayout = PreparedText(parsed.displaySpans, block: block, width: width, size: size)
         }
         return result
     }
