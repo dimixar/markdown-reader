@@ -72,8 +72,11 @@ func testLocalImages(_ fixtureBase: URL) async throws {
             precondition(label.size == CGSize(width: 384, height: 128) && label.label == "Figure")
         }
         expectLocalFailure(.changed) { _ = try unscoped.openImage("image2.jpg") }
-        for path in ["linked-dir/image%201.png", "linked.png", "pipe.png", "absent.png"] {
+        for path in ["linked-dir/image%201.png", "linked.png", "pipe.png"] {
             expectLocalFailure(.inaccessible) { _ = try root.openImage(path) }
+        }
+        for path in ["absent.png", "absent-folder/image.png"] {
+            expectLocalFailure(.missingAsset) { _ = try root.openImage(path) }
         }
         expectLocalFailure(.budget) { _ = try root.openImage("too-many-bytes.png") }
         for path in ["too-many-pixels.png", "jpeg-metadata.jpg", "png-profile.png"] {
@@ -130,6 +133,7 @@ func testLocalImages(_ fixtureBase: URL) async throws {
     cache.purgeForMemoryPressure()
     precondition(!first.canInstall(stale, at: 2) && cache.snapshot.liveLocalBytes > 0)
     withExtendedLifetime(stale) {}
+    await testLocalMissingRetryPolicy(root)
 
     // Replacing a directory with a different one cannot change the lazy base,
     // even if the replacement contains a hardlink to the original document.
@@ -163,7 +167,53 @@ func testLocalImages(_ fixtureBase: URL) async throws {
         try Data("# Replaced\n".utf8).write(to: document, options: .atomic)
         expectLocalFailure(.changed) { _ = try lazy.openImage("image2.jpg") }
         expectLocalFailure(.changed) { _ = try root.openImage("image2.jpg") }
+        try fm.removeItem(at: document)
+        // Missing document is never a retryable asset failure.
+        expectLocalFailure(.inaccessible) { _ = try root.openImage("image2.jpg") }
     }.value
+}
+
+@MainActor
+private func testLocalMissingRetryPolicy(_ root: LocalImageRoot) async {
+    let pipeline = GraphicPipeline()
+    defer { pipeline.endDocument() }
+    let beforeMiss = ContinuousClock.now
+    await scheduleLocal(pipeline, index: 0, root: root, destination: "absent.png", alt: "Missing")
+    let afterCooldown = ContinuousClock.now.advanced(by: GraphicPipeline.localMissingRetryDelay)
+    precondition(pipeline.hasLocalMiss(0) && pipeline.hasResult(0) && pipeline.localImageOpenAttempts == 1)
+    pipeline.invalidateReferenceMath()
+    pipeline.reset()
+    pipeline.localImageRemounted(0, now: afterCooldown)
+    precondition(pipeline.hasResult(0), "A presentation reset or remount without retirement must not retry")
+    pipeline.localImageRetired(0)
+    pipeline.localImageRemounted(0, now: beforeMiss)
+    pipeline.localImageRemounted(0, now: afterCooldown)
+    precondition(pipeline.hasResult(0), "An early remount requires another retirement before retrying")
+    pipeline.localImageRetired(0)
+    pipeline.localImageRemounted(0, now: afterCooldown)
+    precondition(!pipeline.hasResult(0))
+    pipeline.startLocal(0, root: root, destination: "absent.png", label: "Missing",
+                        displayBounds: CGSize(width: 132, height: 132), backingScale: 1) {
+        preconditionFailure("A retry canceled before lane admission must not publish")
+    }
+    precondition(pipeline.activeIndex == 0)
+    pipeline.cancelActive() // Same main-actor turn, before the queued job can acquire the lane.
+    pipeline.localImageRemounted(0, now: afterCooldown)
+    precondition(pipeline.hasLocalMiss(0) && pipeline.hasResult(0) && pipeline.localImageOpenAttempts == 1)
+    pipeline.localImageRetired(0)
+    pipeline.localImageRemounted(0, now: afterCooldown)
+    precondition(!pipeline.hasResult(0))
+    await scheduleLocal(pipeline, index: 0, root: root, destination: "absent.png", alt: "Missing")
+    pipeline.localImageRetired(0)
+    pipeline.localImageRemounted(0, now: afterCooldown)
+    precondition(!pipeline.hasLocalMiss(0) && pipeline.hasResult(0) && pipeline.localImageOpenAttempts == 2)
+
+    await scheduleLocal(pipeline, index: 1, root: root, destination: "linked.png", alt: "Denied")
+    pipeline.localImageRetired(1)
+    pipeline.localImageRemounted(1, now: afterCooldown)
+    precondition(!pipeline.hasLocalMiss(1) && pipeline.hasResult(1) && pipeline.localImageOpenAttempts == 3)
+    pipeline.endDocument()
+    precondition(!pipeline.hasResult(0) && !pipeline.hasResult(1))
 }
 
 private func testLocalImagePaths() throws {

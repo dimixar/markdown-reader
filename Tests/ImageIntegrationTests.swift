@@ -22,6 +22,8 @@ import ImageIO
     let document = folder.appendingPathComponent("image-integration.md")
     let image = folder.appendingPathComponent("sample chart.png")
     let other = folder.appendingPathComponent("image-replacement.md")
+    let late = folder.appendingPathComponent("late-chart-\(UUID().uuidString).png")
+    let absent = folder.appendingPathComponent("absent-chart-\(UUID().uuidString).png")
     let frame = NSRect(x: 0, y: 0, width: 820, height: 720)
     let app = ReaderView(frame: frame, host: .application)
     let quickLook = PreviewViewController()
@@ -29,7 +31,7 @@ import ImageIO
     defer {
         app.cancel()
         preview.cancel()
-        for file in [document, image, other] { try? FileManager.default.removeItem(at: file) }
+        for file in [document, image, other, late] { try? FileManager.default.removeItem(at: file) }
     }
     let ctx = CGContext(data: nil, width: 360, height: 120, bitsPerComponent: 8, bytesPerRow: 0,
                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -109,6 +111,50 @@ import ImageIO
     try await waitFor { blocks(app).compactMap(\.graphicView).count == 4 }
     let labels = blocks(app).compactMap { $0.graphicView?.accessibilityLabel() }.sorted()
     precondition(labels == ["Chart 1", "Chart 2", "Chart 3", "Chart 4"])
+    app.cancel()
+
+    let retryDocument = "![Late chart](\(late.lastPathComponent))\n\n![Still missing](\(absent.lastPathComponent))\n\n"
+        + String(repeating: "Filler paragraph.\n\n", count: 160) + "# Far target\n"
+    try Data(retryDocument.utf8).write(to: document)
+    let originalAttempts = app.localImageOpenAttempts
+    try await app.load(document)
+    try await waitFor {
+        app.isIndexComplete && text("Late chart", in: app)?.isSelectable == true
+            && text("Still missing", in: app)?.isSelectable == true && !blocks(app).contains(where: \.awaitingGraphic)
+    }
+    let firstAlt = text("Late chart", in: app)!
+    let firstAltBlock = firstAlt.superview!
+    precondition(app.localImageOpenAttempts == originalAttempts + 2)
+    try FileManager.default.copyItem(at: image, to: late)
+    // The asset now exists, but small movements and time spent in the same
+    // mounted fallback are not grounds for retrying or polling.
+    for y in [12.0, 0, 16, 0] { scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); await Task.yield() }
+    try await Task.sleep(for: GraphicPipeline.localMissingRetryDelay)
+    precondition(text("Late chart", in: app) === firstAlt && app.localImageOpenAttempts == originalAttempts + 2)
+
+    func moveAway() async throws {
+        app.jump(to: "far-target")
+        try await waitFor { text("Far target", in: app) != nil && text("Still missing", in: app) == nil }
+    }
+    func returnToImages() async throws {
+        app.jump(to: "")
+        try await waitFor {
+            blocks(app).contains { $0.graphicView?.accessibilityLabel() == "Late chart" }
+                && text("Still missing", in: app)?.isSelectable == true && !blocks(app).contains(where: \.awaitingGraphic)
+        }
+    }
+    try await moveAway()
+    precondition(firstAltBlock.superview == nil)
+    try await returnToImages()
+    precondition(app.localImageOpenAttempts == originalAttempts + 4)
+    try await moveAway()
+    try await returnToImages()
+    // Only the now-valid chart reopens to revalidate its cached bitmap.
+    precondition(app.localImageOpenAttempts == originalAttempts + 5)
+
+    try await quickLook.preparePreviewOfFile(at: document)
+    precondition(preview.localImageOpenAttempts == 0 && text("Late chart", in: preview)?.isSelectable == true)
+    precondition(blocks(preview).allSatisfy { $0.graphicView == nil && !$0.awaitingGraphic })
     app.cancel()
     testLiveGraphicLimits()
 }

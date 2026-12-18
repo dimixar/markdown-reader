@@ -86,4 +86,56 @@ func testGraphicIntegration() async throws {
     let parsed = ParsedBlock(scan.next()!, source: source, references: [:])
     precondition(parsed.spans.compactMap(\.math) == ["a_b+c_d"])
     precondition(parsed.spans.compactMap(\.link).first?.absoluteString == "https://example.org/$abc$")
+    await testReferenceGraphicsInvalidation()
+}
+
+@MainActor private func testReferenceGraphicsInvalidation() async {
+    func parse(_ raw: String, references: [String: String] = [:]) -> ParsedBlock {
+        let source = MarkdownSource(data: Data(raw.utf8))
+        var scan = MarkdownScanner(source: source)
+        return ParsedBlock(scan.next()!, source: source, references: references)
+    }
+    func render(_ pipeline: GraphicPipeline, _ index: Int, _ parsed: ParsedBlock) async {
+        precondition(pipeline.activeIndex == nil && !pipeline.hasResult(index))
+        await withCheckedContinuation { (complete: CheckedContinuation<Void, Never>) in
+            pipeline.start(index, parsed: parsed, kind: nil, width: 700, size: 17, dark: false) { complete.resume() }
+        }
+    }
+    let early = parse("$x[i]$y$"), late = parse("$x[i]$y$", references: ["i": "/x"])
+    let stable = parse("$z$"), badReference = parse("$x[i]{$"), badStable = parse("$z{$")
+    precondition(early.spans.compactMap(\.math) == ["x[i]"] && late.spans.compactMap(\.math) == ["y"])
+    let pipeline = GraphicPipeline(), other = GraphicPipeline()
+    defer { pipeline.endDocument(); other.endDocument() }
+    await render(pipeline, 0, early)
+    await render(pipeline, 1, stable)
+    await render(pipeline, 2, badReference)
+    await render(pipeline, 3, badStable)
+    await render(other, 0, early)
+    guard case .inline(let old) = pipeline.result(0), old["x[i]"] != nil,
+          case .inline = pipeline.result(1), case .source = pipeline.result(2),
+          case .source = pipeline.result(3) else { preconditionFailure("Expected cached math and source negatives") }
+
+    // No yield between scheduling and invalidation: the old request must
+    // neither publish nor clear the next request at the same index.
+    pipeline.start(4, parsed: early, kind: nil, width: 700, size: 17, dark: false) {
+        preconditionFailure("Invalidated math reached publication")
+    }
+    precondition(pipeline.activeIndex == 4)
+    pipeline.invalidateReferenceMath()
+    precondition(pipeline.activeIndex == nil && !pipeline.hasResult(4))
+    precondition(!pipeline.hasResult(0) && !pipeline.hasResult(2))
+    precondition(pipeline.hasResult(1) && pipeline.hasResult(3) && other.hasResult(0))
+    await render(pipeline, 4, late)
+    await render(pipeline, 0, late)
+    for i in [0, 4] {
+        guard case .inline(let fresh) = pipeline.result(i), fresh["y"] != nil, fresh["x[i]"] == nil else {
+            preconditionFailure("The late definition must produce the new equation")
+        }
+    }
+    await withCheckedContinuation { (complete: CheckedContinuation<Void, Never>) in
+        pipeline.start(5, parsed: stable, kind: nil, width: 700, size: 17, dark: false) { complete.resume() }
+        pipeline.invalidateReferenceMath()
+        precondition(pipeline.activeIndex == 5, "Unrelated math must keep its active slot")
+    }
+    precondition(pipeline.hasResult(5))
 }

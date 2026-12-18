@@ -231,6 +231,32 @@ func testViewportScheduling() async throws {
     reader.cancel()
     precondition(message == nil && page.subviews.isEmpty && !reader.isIndexComplete)
 
+    // Make the early native result win the race with a late reference.
+    // Re-parsing must not let that positive cache hit suppress the new TeX.
+    let formula = "$a [label] b$foo$\n\n" + prose + "[label]: /x\n"
+    try Data(formula.utf8).write(to: url)
+    let mathGate = publicationGate()
+    try await reader.load(url, beforeIndexPublication: mathGate.wait)
+    func equation(_ label: String, linked: Bool) -> Bool {
+        for block in page.subviews where block.frame.intersects(viewport) {
+            guard let text = block.subviews.first as? NSTextView, let storage = text.textStorage else { continue }
+            var equationLabel: String?
+            var hasLink = false
+            storage.enumerateAttributes(in: NSRange(location: 0, length: storage.length)) { attributes, _, _ in
+                if let attachment = attributes[.attachment] as? EquationAttachment {
+                    equationLabel = attachment.graphic.label
+                }
+                if (attributes[.link] as? URL)?.path == "/x" { hasLink = true }
+            }
+            if equationLabel == "Equation: " + label && hasLink == linked { return true }
+        }
+        return false
+    }
+    try await waitFor { equation("a [label] b", linked: false) }
+    precondition(!reader.isIndexComplete)
+    mathGate.release()
+    try await waitFor { reader.isIndexComplete && equation("foo", linked: true) }
+
     // Keep the viewport moving by more than the prefetch threshold while
     // both equations remain on screen. Visible math must not wait for idle.
     let math = prose + "# Equations\n\nInline $x^2$.\n\n$$x^2$$\n\n" + prose

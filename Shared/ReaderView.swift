@@ -111,6 +111,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
     private var imageRoot: LocalImageRoot?
     private var imageScale: CGFloat = 1
     var allowsLocalImages: Bool { imageRoot != nil }
+    var localImageOpenAttempts: Int { graphics.localImageOpenAttempts }
     /// True only when the layout through EOF has been published, not on a safety limit.
     private(set) var isIndexComplete = false
     private var blocks: [Block] = []
@@ -384,6 +385,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
         for i in 0..<heights.count { updated.measure(i, height: heights.top(of: i + 1) - heights.top(of: i)) }
         heights = updated
         if self.references.count != references.count {
+            graphics.invalidateReferenceMath()
             self.references = references
             // Keep the old view on screen until the resolved text is ready.
             parsed = parsed.filter { !$0.value.mayUseReferences }
@@ -772,6 +774,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
                 let retireImage = !viewport.contains(i) && view.graphicView != nil && blocks[i].graphic == nil
                 if !viewport.contains(i), view.awaitingGraphic, parsed[i]?.localImage != nil { graphics.discardLocal(i) }
                 if !retained.contains(i) || changed || (recolor && view.tableView == nil) || retireImage {
+                    if allowsLocalImages && !retained.contains(i) { graphics.localImageRetired(i) }
                     if !textChanged && !appearanceChanged, textViews.count < 12, let text = view.detachTextView() {
                         textViews.append(text)
                     }
@@ -796,7 +799,12 @@ final class ReaderView: NSView, NSTextViewDelegate {
                     return viewport.count + 2 * min(abs(i - first), abs(i - last)) + (trailing ? 1 : 0)
                 }
                 ordered = wanted.filter { i in
-                    if !viewport.contains(i), parsed[i]?.localImage != nil { return false }
+                    if !viewport.contains(i) {
+                        if parsed[i]?.localImage != nil { return false }
+                        // A pruned parse must not remount missing alt text in
+                        // overscan and consume its one visible retry.
+                        if allowsLocalImages, parsed[i] == nil, rendered[i] == nil, graphics.hasLocalMiss(i) { return false }
+                    }
                     guard let view = rendered[i] else { return true }
                     guard !view.hasSelection, parsed[i] == nil || (view.awaitingGraphic && graphics.hasResult(i)) else { return false }
                     if view.tableView != nil, (!viewport.contains(i) && view.awaitingGraphic) || tableIsBusy(i) { return false }
@@ -841,6 +849,7 @@ final class ReaderView: NSView, NSTextViewDelegate {
                    fence.isClosed, fence.bodyRange == block.range {
                     language = fence.language
                 } else { language = nil }
+                if allowsLocalImages, viewport.contains(i), rendered[i] == nil { graphics.localImageRemounted(i) }
                 requests.append(BlockPreparation(index: i, block: block, cached: parsed[i],
                     width: block.kind == .table ? tableWidth : columnWidth, size: fontSize,
                     widths: widths, graphic: block.kind == .table ? nil : graphics.result(i), highlightLanguage: language))

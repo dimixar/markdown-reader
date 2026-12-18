@@ -7,7 +7,7 @@ import zlib
 /// Local resources are optional. Rejection, file errors and decoder limits
 /// all become selectable alternative text, but are distinct at this boundary.
 enum LocalImageError: Error, Equatable {
-    case destination, inaccessible, changed, budget, malformed
+    case destination, inaccessible, missingAsset, changed, budget, malformed
 }
 
 /// The app verifies paths against the parent pinned by SourceFile. A reader
@@ -40,12 +40,12 @@ final class LocalImageRoot: @unchecked Sendable {
         defer { if parent != root { Darwin.close(parent) } }
         for component in components.dropLast() {
             try Task.checkCancellation()
-            let next = try LocalImageFile.openDirectory(in: parent, name: component)
+            let next = try LocalImageFile.openDirectory(in: parent, name: component, missingAsset: true)
             if parent != root { Darwin.close(parent) }
             parent = next
         }
         guard let leaf = components.last else { throw LocalImageError.destination }
-        let descriptor = try LocalImageFile.openRegular(in: parent, name: leaf)
+        let descriptor = try LocalImageFile.openRegular(in: parent, name: leaf, missingAsset: true)
         do {
             let signature = try LocalImageFile.inspect(descriptor)
             let format: LocalImageFile.Format = leaf.lowercased().hasSuffix(".png") ? .png : .jpeg
@@ -163,7 +163,8 @@ final class LocalImageFile {
         }
     }
 
-    private static func openEntry(in parent: Int32, name: String, flags: Int32) throws -> Int32 {
+    private static func openEntry(in parent: Int32, name: String, flags: Int32,
+                                  missingAsset: Bool = false) throws -> Int32 {
         // Defense in depth: no OS component call may re-interpret a slash or NUL.
         guard (parent == AT_FDCWD && name == "/") || !name.utf8.contains(where: { $0 == 0 || $0 == 47 }) else {
             throw LocalImageError.destination
@@ -173,13 +174,16 @@ final class LocalImageFile {
                 try Task.checkCancellation()
                 let fd = Darwin.openat(parent, path, flags)
                 if fd >= 0 { return fd }
-                if errno != EINTR { throw LocalImageError.inaccessible }
+                let error = errno
+                if missingAsset && error == ENOENT { throw LocalImageError.missingAsset }
+                if error != EINTR { throw LocalImageError.inaccessible }
             }
         }
     }
 
-    fileprivate static func openDirectory(in parent: Int32, name: String) throws -> Int32 {
-        let fd = try openEntry(in: parent, name: name, flags: baseFlags | O_DIRECTORY)
+    fileprivate static func openDirectory(in parent: Int32, name: String,
+                                          missingAsset: Bool = false) throws -> Int32 {
+        let fd = try openEntry(in: parent, name: name, flags: baseFlags | O_DIRECTORY, missingAsset: missingAsset)
         var filesystem = statfs()
         guard Darwin.fstatfs(fd, &filesystem) == 0, filesystem.f_flags & UInt32(MNT_LOCAL) != 0 else {
             Darwin.close(fd)
@@ -188,13 +192,19 @@ final class LocalImageFile {
         return fd
     }
 
-    fileprivate static func openRegular(in parent: Int32, name: String) throws -> Int32 {
+    fileprivate static func openRegular(in parent: Int32, name: String,
+                                        missingAsset: Bool = false) throws -> Int32 {
         guard !name.utf8.contains(where: { $0 == 0 || $0 == 47 }) else { throw LocalImageError.destination }
         var info = stat()
+        // Only initial ENOENT on the authorized asset path is retryable. An
+        // unavailable document, denied path or raced replacement is not.
+        if name.withCString({ Darwin.fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }) != 0 {
+            if missingAsset && errno == ENOENT { throw LocalImageError.missingAsset }
+            throw LocalImageError.inaccessible
+        }
         // Do not open known pipes, devices, symlinks or cloud placeholders.
         // Check the opened fd again to handle replacements between the calls.
-        guard name.withCString({ Darwin.fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
-              isLocalRegular(info) else { throw LocalImageError.inaccessible }
+        guard isLocalRegular(info) else { throw LocalImageError.inaccessible }
         let fd = try openEntry(in: parent, name: name, flags: baseFlags)
         var opened = stat()
         guard Darwin.fstat(fd, &opened) == 0, isLocalRegular(opened),

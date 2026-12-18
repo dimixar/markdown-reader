@@ -109,14 +109,14 @@ final class GraphicCache {
     }
 
     private enum Value {
-        case base(GraphicResult)
+        case base(GraphicResult, usesReferences: Bool)
         case upgrade(RenderedGraphic)
         case local(LocalImageBitmap)
 
         var images: [CGImage] {
             switch self {
-            case .base(.display(let graphic)), .upgrade(let graphic): return [graphic.image]
-            case .base(.inline(let graphics)): return graphics.values.map(\.image)
+            case .base(.display(let graphic), _), .upgrade(let graphic): return [graphic.image]
+            case .base(.inline(let graphics), _): return graphics.values.map(\.image)
             case .base: return []
             case .local(let bitmap): return [bitmap.image]
             }
@@ -184,13 +184,24 @@ final class GraphicCache {
     func hasResult(_ index: Int, namespace: UUID) -> Bool { entries[.base(namespace, index)] != nil }
 
     func result(_ index: Int, namespace: UUID) -> GraphicResult? {
-        if case .base(let value) = lookup(.base(namespace, index)) { return value }
+        if case .base(let value, _) = lookup(.base(namespace, index)) { return value }
         return nil
     }
 
     @discardableResult
-    func cache(_ result: GraphicResult, index: Int, namespace: UUID) -> Bool {
-        insert(.base(result), for: .base(namespace, index))
+    func cache(_ result: GraphicResult, index: Int, namespace: UUID, usesReferences: Bool = false) -> Bool {
+        insert(.base(result, usesReferences: usesReferences), for: .base(namespace, index))
+    }
+
+    /// The cache is independently bounded. Do not retain block IDs in the
+    /// reader just to invalidate a result after its parsed fragment is gone.
+    func removeReferenceMath(namespace: UUID) {
+        let affected = entries.compactMap { key, entry -> Key? in
+            guard case .base(let owner, _) = key, owner == namespace,
+                  case .base(_, true) = entry.value else { return nil }
+            return key
+        }
+        for key in affected { remove(key) }
     }
 
     func remove(namespace: UUID) {

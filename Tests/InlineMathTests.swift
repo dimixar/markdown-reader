@@ -49,6 +49,14 @@ func testInlineMath() throws {
     precondition(references.spans.contains { $0.link?.absoluteString == "https://example.org/a" && $0.text == "A $x$" })
     precondition(references.spans.contains { $0.link?.absoluteString == "https://example.org/b" && $0.text == "caption" })
     precondition(math(references) == ["ok"])
+    // A definition arriving after the first viewport can move both dollar
+    // delimiters, not merely add a URL to unchanged text.
+    let late = "$a [label] b$foo$"
+    let before = parse(late, kind: .paragraph)
+    let after = parse(late, kind: .paragraph, references: ["label": "/x"])
+    precondition(before.mayUseReferences && before.hasInlineMath && math(before) == ["a [label] b"])
+    precondition(math(after) == ["foo"] && text(after) == "$a label b$foo$")
+    precondition(after.spans.contains { $0.text == "label" && $0.link?.relativeString == "/x" })
     let escapedNewline = parse("$open" + "\\" + "\n" + "close$ then $ok$", kind: .paragraph)
     precondition(math(escapedNewline) == ["ok"])
     let delimiters = parse(#"# $x<y$ $x[i]$ $\left[x\right]$"#, kind: .heading(1))
