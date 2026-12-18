@@ -1,13 +1,20 @@
 #!/bin/bash
-# Opt-in only. Run via: bash Scripts/benchmark.sh [trials-per-fixture-and-host]
+# Opt-in: bash Scripts/benchmark.sh [trials-per-fixture-and-host] or --extract.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+extract_only=0
+if [[ ${1:-} == --extract ]]; then
+    extract_only=1
+    shift
+fi
 trials=${1:-7}
 reopen=${BENCHMARK_REOPEN_CYCLES:-0}
 first_motion=${BENCHMARK_FIRST_MOTION:-0}
-[[ $# -le 1 && "$trials" =~ ^[1-9][0-9]?$ && "$reopen" =~ ^[0-5]$ && "$first_motion" =~ ^[01]$ ]] || {
-    echo 'usage: BENCHMARK_FIRST_MOTION=0|1 BENCHMARK_REOPEN_CYCLES=0..5 bash Scripts/benchmark.sh [trials, 1..99]' >&2; exit 64;
-}
+if [[ $# -gt 1 || ( "$extract_only" == 1 && $# -ne 0 ) || ! "$trials" =~ ^[1-9][0-9]?$ ||
+      ! "$reopen" =~ ^[0-5]$ || ! "$first_motion" =~ ^[01]$ ]]; then
+    echo 'usage: bash Scripts/benchmark.sh [trials, 1..99] | --extract' >&2
+    exit 64
+fi
 [[ "$first_motion" = 0 || "$reopen" = 0 ]] || { echo 'Do not combine first motion with reopen cycles.' >&2; exit 64; }
 # External watchdog keeps working if the benchmark's main thread cannot poll.
 # Allow one 30 s initial deadline, motion/seek/settle, and extra reopen time.
@@ -30,16 +37,119 @@ sys.exit(result.returncode)
 PY
 }
 
-small=${BENCHMARK_20_MB:-"$HOME/Desktop/Markdown Reader - 20 MB Field Guide.md"}
-large=${BENCHMARK_200_MB:-"$HOME/Desktop/Markdown Reader - 200 MB Field Guide.md"}
+# Install a bounded, byte-verified fixture into an ignored, content-addressed
+# cache. Publish the completion marker last. Never replace an existing entry.
+# Reuse only with matching metadata, not by reading a large fixture before a run.
+prepare_fixture() {
+    python3 - "$PWD" "$@" <<'PY'
+import gzip, hashlib, os, stat, sys, tempfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+name, expected, size = sys.argv[2], sys.argv[3], int(sys.argv[4])
+archive = root / 'Benchmarks' / 'Fixtures' / (name + '.gz')
+artifacts = root / '.artifacts'
+cache = artifacts / 'benchmark-fixtures'
+folder = cache / expected
+fixture = folder / name
+marker = folder / '.verified'
+
+
+def exists(path):
+    return path.exists() or path.is_symlink()
+
+
+def fingerprint():
+    st = fixture.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+        return None
+    return f'{expected} {st.st_dev} {st.st_ino} {st.st_size} {st.st_mtime_ns} {st.st_ctime_ns}\n'
+
+
+def ready():
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return False
+        identity = fingerprint()
+        with marker.open(encoding='ascii') as f:
+            return identity is not None and f.read(1024) == identity
+    except (OSError, UnicodeError):
+        return False
+
+
+for parent in (artifacts, cache, folder):
+    if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+        sys.exit(f'Refusing to use fixture cache path: {parent}')
+    parent.mkdir(exist_ok=True)
+
+if ready():
+    print('cached')
+    sys.exit(0)
+if exists(fixture) or exists(marker):
+    sys.exit(f'Incomplete or changed fixture cache: {folder}. Move that cache directory aside and retry.')
+
+with tempfile.TemporaryDirectory(prefix='.extract-', dir=folder) as scratch:
+    staged = Path(scratch) / 'guide.md'
+    sha = hashlib.sha256()
+    total = 0
+    with gzip.open(archive, 'rb') as src, staged.open('xb') as dst:
+        while block := src.read(1024 * 1024):
+            total += len(block)
+            if total > size:
+                sys.exit(f'Fixture exceeds its advertised size: {archive}')
+            sha.update(block)
+            dst.write(block)
+    if total != size or sha.hexdigest() != expected:
+        sys.exit(f'Shipped fixture size or digest does not match: {archive}')
+    try:
+        os.link(staged, fixture)
+    except FileExistsError:
+        if ready():
+            print('cached')
+            sys.exit(0)
+        sys.exit(f'Concurrent or incomplete fixture extraction: {folder}. Retry when ready.')
+    staged.unlink()  # Remove temporary link before recording the final inode metadata.
+    completion = Path(scratch) / 'verified'
+    completion.write_text(fingerprint(), encoding='ascii')
+    os.link(completion, marker)
+print('extracted')
+PY
+}
+
+small_sha=66e6b60f4a7d51d3bda6d1729c29fd50c18471b0c0f8a19bb7054108992298b7
+large_sha=2ba85279ab080e52434347c6ff37894feb87121d115f3f5e4f5ee7e33e35252d
+small_name='Markdown Reader - 20 MB Field Guide.md'
+large_name='Markdown Reader - 200 MB Field Guide.md'
+fixture_cache="$PWD/.artifacts/benchmark-fixtures"
+small=${BENCHMARK_20_MB:-}
+large=${BENCHMARK_200_MB:-}
+small_state=override
+large_state=unused
+if [[ -z "$small" ]]; then
+    small_state=$(prepare_fixture "$small_name" "$small_sha" 20000000)
+    small="$fixture_cache/$small_sha/$small_name"
+fi
 inputs=("$small")
-if [[ "$first_motion" = 0 ]]; then inputs+=("$large"); fi
+if [[ "$first_motion" = 0 ]]; then
+    large_state=override
+    if [[ -z "$large" ]]; then
+        large_state=$(prepare_fixture "$large_name" "$large_sha" 200000000)
+        large="$fixture_cache/$large_sha/$large_name"
+    fi
+    inputs+=("$large")
+fi
 for f in "${inputs[@]}"; do
     [[ -f "$f" && -r "$f" ]] || { echo "Missing fixture: $f" >&2; exit 66; }
 done
 [[ $(stat -f %z "$small") = 20000000 ]] || { echo 'Expected 20,000,000-byte fixture.' >&2; exit 66; }
 if [[ "$first_motion" = 0 && $(stat -f %z "$large") != 200000000 ]]; then
     echo 'Expected 200,000,000-byte fixture.' >&2; exit 66
+fi
+if [[ "$extract_only" = 1 ]]; then
+    for f in "${inputs[@]}"; do
+        if [[ "$f" = /* ]]; then printf '%s\n' "$f"; else printf '%s/%s\n' "$PWD" "$f"; fi
+    done
+    exit 0
 fi
 
 # Standalone artifacts (including resource copies and module cache) never replace an app or fixture.
@@ -69,7 +179,9 @@ xcrun swiftc -O -parse-as-library -module-cache-path "$out/ModuleCache" -I "$pro
     git rev-parse HEAD
     git status --short
     shasum -a 256 Shared/*.swift Preview/*.swift Benchmarks/ReaderBenchmark.swift "$out/ReaderBenchmark"
-    printf 'First-motion mode: %s\nTrials per group: %s\nReopen cycles: %s\nTrial watchdog seconds: %s\nDisk cache: uncontrolled (no purge/forced warmup).\n' "$first_motion" "$trials" "$reopen" "$trial_timeout"
+    printf 'First-motion mode: %s\nTrials per group: %s\nReopen cycles: %s\nTrial watchdog seconds: %s\n' "$first_motion" "$trials" "$reopen" "$trial_timeout"
+    printf 'Fixture source (20/200 MB): %s/%s\n' "$small_state" "$large_state"
+    printf 'Disk cache: uncontrolled (first extraction may warm files; no purge or deliberate warmup on reuse).\n'
 } > "$out/environment.txt"
 
 record_trial() {
@@ -101,6 +213,16 @@ shasum -a 256 "${inputs[@]}" > "$out/fixtures.sha256"
 stat -f '%N: size=%z mtime_unix=%m device=%d inode=%i' "${inputs[@]}" > "$out/fixtures.after.txt"
 if ! cmp -s "$out/fixtures.before.txt" "$out/fixtures.after.txt"; then
     echo 'Fixture identity, size, or mtime changed; timing results are not comparable.' >&2
+    exit 1
+fi
+large_actual=
+{
+    read -r small_actual _
+    if [[ "$first_motion" = 0 ]]; then read -r large_actual _; fi
+} < "$out/fixtures.sha256"
+if [[ ( "$small_state" != override && "$small_actual" != "$small_sha" ) ||
+      ( "$first_motion" = 0 && "$large_state" != override && "$large_actual" != "$large_sha" ) ]]; then
+    echo 'Bundled fixture cache content changed; timing results are not comparable.' >&2
     exit 1
 fi
 

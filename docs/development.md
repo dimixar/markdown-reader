@@ -1,6 +1,6 @@
 # Building and testing Markdown Reader
 
-[Overview](../README.md) · [Reader guide](reading.md) · [Rendering pipeline](#how-a-document-reaches-the-screen) · [Verification](#verification) · [Packaging](#local-packaging)
+[Overview](../README.md) · [Reader guide](reading.md) · [Rendering pipeline](#how-a-document-reaches-the-screen) · [Verification](#verification) · [Packaging](#local-packaging) · [Proposed roadmap](roadmap.md)
 
 ## Build from source
 
@@ -27,27 +27,35 @@ flowchart TD
     R --> S[Read bounded file ranges]
     S --> P[Scan first blocks]
     P --> I[Index remaining blocks and links]
-    P --> V[Choose visible blocks and neighbors]
+    P --> V[Prioritize visible blocks]
     I --> V
     V --> T[Prepare text and tables]
     V --> G[Render diagrams and math]
-    T --> L[Update page and preserve position]
+    V --> B[Decode local images in the app]
+    B --> L[Update page and preserve position]
+    T --> L
     G --> L
 ```
 
 ### Index and seek
 
-The file-backed scanner in [MarkdownSource](../Shared/MarkdownSource.swift) reads bounded ranges on demand and records block ranges, headings and reference definitions, subject to index and metadata limits. [ReaderView](../Shared/ReaderView.swift) starts with at most 96 block descriptors, then continues scanning on a lower-priority task. The first viewport doesn't wait for the full index. When the index arrives, the reader keeps measurements from the initial range and retries pending heading jumps. If the file changes or becomes unreadable, the reader invalidates the source rather than mixing generations.
+[SourceFile](../Shared/SourceFile.swift) reads ranges from an open regular file and checks its signature around reads. This detects ordinary changes, not every path replacement. A failed document read clears that generation. [Reopening](../App/ReaderWindowController.swift) retries a failed app window with the requested heading; a duplicate open of a readable file doesn't reload it. Copy errors and index warnings don't mark the document as failed.
 
-[BlockLayout](../Shared/BlockLayout.swift) stores estimated and measured heights in a Fenwick tree. The top of block *k* is the sum of all earlier heights. The tree lets the reader find a block by vertical offset or update a height in logarithmic time. The visible range includes at least one adjacent block on each available side, plus a 35% viewport buffer and up to one more viewport in the direction of travel.
+[ReaderView](../Shared/ReaderView.swift) asks the [scanner](../Shared/MarkdownSource.swift) for up to 96 initial block descriptors. The opening scan uses a 128 KiB batch and, for a short visible prefix, at most one more, with up to 64 KiB of lookahead per read. If the first batch finds no blocks before its budget runs out, a lower-priority task takes over. It continues in 512 KiB batches until content or EOF, preserving earlier definitions. Long runs of blanks or definitions can therefore delay load completion; discovery shows a notice after 150 ms.
+
+Once the first viewport is prepared, any remaining scan runs in the background. It publishes **once**, at EOF or the [block limit](reading.md#large-files-and-recovery), keeping earlier measurements. Only EOF sets `isIndexComplete`. Late definitions invalidate affected text and reference-dependent math. A heading outside the opening index waits for publication; a newer request replaces it and live scrolling cancels it. A missing target gets temporary feedback without removing persistent limit warnings.
+
+[BlockLayout](../Shared/BlockLayout.swift) stores estimated and measured heights in a Fenwick tree. The top of block *k* is the sum of earlier heights. Finding a block by vertical offset or updating a height takes logarithmic time. First paint and fast scrolling prioritize visible content. Normal prefetch targets a 35% viewport buffer on either side, at least one available neighbor per side and up to another viewport in the direction of travel.
 
 ### Prepare and display
 
-[BlockParser](../Shared/BlockParser.swift) converts Markdown into styled spans near the viewport. Ordinary fragments have a 4 KiB budget; code also has a 40-line budget. Complete diagrams and display equations have [separate limits](reading.md#supported-markdown).
+[BlockParser](../Shared/BlockParser.swift) converts Markdown into styled spans near the viewport. Ordinary fragments have a 4 KiB budget; code also has a 40-line budget. The scanner follows long fence delimiters across windows and preserves oversized table rows as literal fragments. [Copy](../Shared/CodeCopy.swift) reads the indexed body directly, not the displayed text. [Highlighting](../Shared/CodeHighlighting.swift) requires a closed, single-fragment fence. [Inline math](../Shared/InlineMath.swift) protects recognized TeX from Markdown formatting even when it runs out of render slots. See the [syntax and limits](reading.md#supported-markdown).
 
 [BlockPreparation](../Shared/BlockPreparation.swift) prepares ordinary fragments in batches of up to eight, with code and tables handled individually. Detached TextKit stacks measure code and table cells before the main thread adopts them. [TableView](../Shared/TableView.swift) draws cells directly and creates a selectable text view on demand. Column proportions are keyed by the original header offset, not the lifetime of a particular view.
 
-[GraphicPipeline](../Shared/GraphicPipeline.swift) schedules native graphics on a serial worker shared by readers in the same process. Local image validation and decoding are also performed off the main thread; AppKit view updates and adoption happen on main. [GraphicRenderer](../Shared/GraphicRenderer.swift) finishes drawing into a bitmap before returning it. The adaptive shared bitmap cache has a 128 MiB combined budget, including a 48 MiB native subset. Separate live bitmap pins have their own bounds of 48 MiB native and 32 MiB local; those pins and temporary renders are not covered by the cache budget, so it is not a total-memory ceiling. App-only native preview upgrades are bounded by 4,096 pixels per side and 4 million pixels; Quick Look and local images retain the base raster.
+[GraphicPipeline](../Shared/GraphicPipeline.swift) schedules native graphics on a serial worker shared by readers in the same process. [GraphicRenderer](../Shared/GraphicRenderer.swift) finishes drawing into a bitmap before returning it. In the app, [local image validation and decoding](../Shared/LocalImages.swift) run on a separate worker. For each cached missing-file result, the reader allows one retry when the image block is remounted in view after a 250 ms cooldown. Rejected paths don't get this retry. Quick Look never requests local images.
+
+The shared [bitmap cache](../Shared/GraphicCache.swift) holds up to 512 entries and 128 MiB combined, including at most 48 MiB of native graphics. Memory pressure can clear the cache while displayed images remain pinned. Live pins have separate limits of 48 MiB native and 32 MiB local. These costs can overlap; neither the cache nor pin budgets cap total process memory. App-only native preview upgrades are bounded by 4,096 pixels per side and 4 million pixels. Local images and Quick Look retain the base raster.
 
 A worker may finish after a scroll, resize or reload. The reader rechecks the current demand before installing results. It captures the scroll anchor **when applying the change**, not when starting work. If the top cuts through a placeholder that is about to shrink, a stable visible block below it can anchor the page instead.
 
@@ -61,19 +69,26 @@ Look for `Reader tests passed` and a successful exit. The tests use AppKit offsc
 
 | Regression suite | What it exercises |
 | --- | --- |
-| [Scanner](../Tests/ScannerTests.swift) | UTF-8 boundaries, fences, headings, definitions and graphics detection |
-| [Reader](../Tests/ReaderTests.swift) | Height lookup, scrolling, links, a large generated document and preview-controller lifecycle |
-| [Tables](../Tests/TableTests.swift) | Cell layout, wrapping, widths and resize interactions |
-| [Graphic integration](../Tests/GraphicIntegrationTests.swift) | Native rendering, source fallback, anchoring and reloads |
-| [Graphic controls](../Tests/GraphicViewTests.swift) | Zoom, pan, fit, dismissal and wheel-event isolation |
+| [Scanner](../Tests/ScannerTests.swift), [file access](../Tests/SourceFileTests.swift), [structure](../Tests/StructureTests.swift) | UTF-8 and scan boundaries, long fences, limits, file changes, lists, callouts and front matter |
+| [Reader](../Tests/ReaderTests.swift), [viewport](../Tests/ViewportTests.swift) | Large generated file, discovery, linked headings, queued jumps, failed reads, retry decisions and preview cancellation |
+| [Code](../Tests/CodeTests.swift), [feature integration](../Tests/FeatureIntegrationTests.swift) | Highlighting, source fidelity and whole-fence copying with a substitute clipboard |
+| [Tables](../Tests/TableTests.swift), [table math](../Tests/TableMathTests.swift), [table integration](../Tests/TableMathIntegrationTests.swift) | Wrapping, resizing, interaction, equation fallback and scroll anchoring |
+| [Inline math](../Tests/InlineMathTests.swift), [graphic integration](../Tests/GraphicIntegrationTests.swift) | Formula recognition, literal TeX, native rendering and reloads |
+| [Graphic controls](../Tests/GraphicViewTests.swift), [zoom](../Tests/ZoomTests.swift) | Pan, fit, dismissal, wheel isolation and higher-resolution rendering |
+| [Local images](../Tests/LocalImageTests.swift), [image integration](../Tests/ImageIntegrationTests.swift) | Path and decoder limits, missing-file retries, cache pressure and Quick Look fallback |
 
-The large-document timings describe an offscreen test, not cold launch or Finder latency. Automated tests don't select the system default reader or exercise Finder's Spacebar interface.
+Automated tests don't select the system default reader or exercise Finder's Spacebar interface. The offscreen benchmarks run separately from `make check`. They don't measure cold launch, Finder latency or displayed frames.
+
+- **[Large files](../Benchmarks/README.md#large-file-fixtures):** `bash Scripts/benchmark.sh 7` extracts the included 20 MB and 200 MB Field Guides as needed and runs both reader hosts. For manual reading only, run `bash Scripts/benchmark.sh --extract` instead.
+- **[Image cache](../Benchmarks/README.md#local-image-cache-diagnostic-opt-in):** after the Release build, `bash Scripts/benchmark-c.sh 3` generates a Markdown document and PNGs for two app readers.
+
+Extracted guides, generated images and results stay under `.artifacts/`, outside the packaged app. Preparing new files can warm the file cache.
 
 ### Manual checks
 
 1. Open [Graphics.md](../Examples/Graphics.md) in both appearances. Expand the diagram and an inline equation, zoom, drag and dismiss. Check that the paragraph beneath the graphic stays in place.
 2. Open [Tables.md](../Examples/Tables.md). Resize a column, scroll away and back, then double-click a divider to reset. Toggle full width with **⇧⌘T**.
-3. Try a long document. Jump to a distant heading, reverse scroll direction and reload while graphics are still appearing. Check for persistent gaps or content from the previous load.
+3. In a long document, try a distant heading while indexing, then repeat and scroll before the jump resolves. Reload during rendering. Check for stale jumps, gaps or content from the previous load.
 4. Install the packaged app, select an example in Finder and press **Space**. Verify that internal links work, then dismiss the preview and open another file. If Finder shows another renderer, check [extension registration](reading.md#quick-look).
 
 ## Local packaging
