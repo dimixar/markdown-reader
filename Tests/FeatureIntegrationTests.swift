@@ -73,6 +73,39 @@ import AppKit
     try await waitFor { reader.isIndexComplete }
     precondition(buttons.first?.isEnabled == false && buttons.first?.toolTip?.contains("8 MiB") == true)
 
+    // A continuation that would close a fence cannot enable Copy if the
+    // block limit makes that continuation permanently unreachable.
+    let forty = String(repeating: "echo ok\n", count: 40)
+    let fortyOne = forty + "echo hidden\n"
+    let overflowing = "```sh\n" + fortyOne + "```\n"
+    try await open(overflowing, limits: .init(blocks: 1))
+    try await waitFor { buttons.first?.accessibilityHelp()?.contains("indexed") == true }
+    precondition(!reader.isIndexComplete && buttons.count == 1 && !buttons[0].isEnabled)
+    buttons[0].performClick(nil)
+    precondition(blocks[0].onCopyCode == nil)
+    try await open(overflowing, limits: .init(blocks: 2))
+    precondition(reader.isIndexComplete && buttons[0].isEnabled && copies.count == 2)
+    buttons[0].performClick(nil)
+    try await waitFor { copies.count == 3 }
+    precondition(copies.last == fortyOne)
+    try await open("```sh\n" + forty + "```\n\nOverflow\n", limits: .init(blocks: 1))
+    precondition(buttons[0].isEnabled)
+    buttons[0].performClick(nil)
+    try await waitFor { copies.count == 4 }
+    precondition(copies.last == forty)
+
+    // Also cross the 96-descriptor handoff, this time with a long closer.
+    let many = String(repeating: forty, count: 96)
+    let longClose = "```" + String(repeating: " ", count: 4_093) + "\n"
+    try await open("```sh\n" + many + "echo hidden\n" + longClose, limits: .init(blocks: 96))
+    try await waitFor { buttons.first?.accessibilityHelp()?.contains("indexed") == true }
+    precondition(!buttons[0].isEnabled && blocks[0].onCopyCode == nil)
+    try await open("```sh\n" + forty + longClose + "# Outside\n")
+    try await waitFor { reader.isIndexComplete && buttons.first?.isEnabled == true }
+    buttons[0].performClick(nil)
+    try await waitFor { copies.count == 5 }
+    precondition(copies.last == forty)
+
     let dense = (0..<180).map { "## Section \($0) $x^2$\n\n- Formula $a_b$\n\n> [!TIP]\n> Read $y$\n\n" }.joined()
     try await open(dense)
     let title = texts.first { $0.string.hasPrefix("Section 0 ") }!
@@ -99,5 +132,5 @@ import AppKit
     reader.jump(to: "section-45-x2")
     try await open("# Replacement\n")
     try await Task.sleep(for: .milliseconds(70))
-    precondition(texts.map(\.string) == ["Replacement"] && buttons.isEmpty && copies.count == 2)
+    precondition(texts.map(\.string) == ["Replacement"] && buttons.isEmpty && copies.count == 5)
 }

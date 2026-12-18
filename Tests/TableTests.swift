@@ -39,6 +39,28 @@ func testTableParsing() {
     let all = grids.reversed().flatMap(\.tableRows)
     precondition(all.map { $0[0].map(\.text).joined() } == ["Key"] + (1...240).map(String.init))
     precondition(all.dropFirst().allSatisfy { $0[0].first?.isTableHeader == false })
+
+    // An oversized physical row stays selectable as source; do not make a
+    // second row from its tail or lose the schema when normal rows resume.
+    let oversized = "| Too long | " + String(repeating: "x", count: 4_200) + " | $x$ |\n"
+    let wide = MarkdownSource(data: Data(("| Key | Notes | Count |\n| :--- | :---: | ---: |\n"
+        + oversized + "| Next | Saved | 3 |\n").utf8))
+    var wideScan = MarkdownScanner(source: wide)
+    var wideParts: [Block] = []
+    while let next = wideScan.next() { wideParts.append(next) }
+    let literal = wideParts.filter(\.isLiteral)
+    precondition(literal.count > 1 && literal.map { wide.text($0) }.joined() == oversized)
+    for block in literal {
+        let parsed = ParsedBlock(block, source: wide, references: [:])
+        var expected = wide.text(block)
+        if expected.last?.isNewline == true { expected.removeLast() }
+        precondition(parsed.tableRows.isEmpty && !parsed.hasInlineMath && parsed.spans.count == 1)
+        precondition(parsed.spans[0].text == expected && parsed.spans[0].style.isEmpty)
+    }
+    let rowsBeforeAndAfter = wideParts.filter { !$0.isLiteral }.map { ParsedBlock($0, source: wide, references: [:]) }
+    precondition(rowsBeforeAndAfter.count == 2 && rowsBeforeAndAfter.allSatisfy { $0.tableAlignments == [.left, .center, .right] })
+    let cells = rowsBeforeAndAfter.flatMap(\.tableRows).map { $0.map { $0.map(\.text).joined() } }
+    precondition(cells == [["Key", "Notes", "Count"], ["Next", "Saved", "3"]])
 }
 
 @MainActor

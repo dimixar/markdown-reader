@@ -75,6 +75,82 @@ func testStructure() throws {
         precondition(source.text(last.bodyRange) == String(repeating: "x", count: 100))
     }
     do {
+        let text = "    first\r\n\tsecond\r  \tthird\n    fourth\r\n"
+        let (source, blocks, _) = scan(text)
+        precondition(blocks.count == 1 && blocks[0].isIndentedCode)
+        precondition(source.text(blocks[0]) == text)
+        precondition(ParsedBlock(blocks[0], source: source, references: [:]).spans.map(\.text).joined()
+                     == "first\r\nsecond\rthird\nfourth")
+
+        let head = String(repeating: "x", count: 60)
+        let long = "    " + head + "    inside the same line\r\n\tfresh line\r\n"
+        let (splitSource, split, _) = scan(long)
+        precondition(split.count == 2 && split.allSatisfy(\.isIndentedCode))
+        precondition(!split[0].startsMidLine && split[1].startsMidLine)
+        precondition(split.map { splitSource.text($0) }.joined() == long)
+        precondition(split.map { ParsedBlock($0, source: splitSource, references: [:]).spans.map(\.text).joined() }
+                     == [head, "    inside the same line\r\nfresh line"])
+
+        let url = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+            .appendingPathComponent("structure-indented-code.md")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fileHead = String(repeating: "x", count: Block.maximumBytes - 4)
+        try Data(("    " + fileHead + "    tail\r\n\tfresh\r    final\n").utf8).write(to: url)
+        let file = try SourceFile(url: url)
+        var scanner = MarkdownScanner(file: file)
+        let first = try scanner.scanBatch(maximumBytes: 64, maximumBlocks: 1)
+        let next = try scanner.scanBatch(maximumBytes: 64, maximumBlocks: 1)
+        precondition(first.blocks.count == 1 && next.blocks.count == 1 && next.isAtEnd)
+        let follower = next.blocks[0]
+        precondition(follower.isIndentedCode && follower.isContinuation && follower.startsMidLine)
+        let body = try file.fragment(for: follower)
+        precondition(ParsedBlock(follower, source: body, references: [:]).spans.map(\.text).joined()
+                     == "    tail\r\nfresh\rfinal")
+    }
+    do {
+        let definitions = #"""
+        [int\[\]]: types.md
+        [a\[b]: open.md
+        [a\]b]: close.md
+        [Mixed\]   CASE]: mixed.md
+        [x\\]: even.md
+        [x\\\]y]: odd.md
+        [a\]b]: wrong.md
+        [plain]: ordinary.md
+        """#
+        let prose = #"""
+        [types][int\[\]] [a\[b] [a\]b][] [mixed\] case] [x\\] [x\\\]y] \[plain] \\[plain] `[a\]b]` [direct](direct.md)
+        """#
+        let links = ["types.md", "open.md", "close.md", "mixed.md", "even.md", "odd.md", "ordinary.md", "direct.md"]
+        func destinations(_ parsed: ParsedBlock) -> [String] { parsed.spans.compactMap { $0.link?.relativeString } }
+        func checkResolved(_ parsed: ParsedBlock) {
+            precondition(destinations(parsed) == links)
+            precondition(parsed.spans.contains { $0.text.contains("[plain]") && $0.link == nil })
+            precondition(parsed.spans.contains { $0.style.contains(.code) && $0.text == #"[a\]b]"# && $0.link == nil })
+        }
+        let (source, blocks, early) = scan(definitions + "\n\n" + prose, size: Block.maximumBytes)
+        precondition(blocks.count == 1)
+        checkResolved(ParsedBlock(blocks[0], source: source, references: early.references))
+        let (missingSource, missing, _) = scan(#"[missing\]label]"#)
+        let literal = ParsedBlock(missing[0], source: missingSource, references: early.references)
+        precondition(destinations(literal).isEmpty && literal.spans.map(\.text).joined() == "[missing]label]")
+
+        let url = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+            .appendingPathComponent("structure-reference-late.md")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data((prose + "\n\n" + definitions).utf8).write(to: url)
+        let file = try SourceFile(url: url)
+        var late = MarkdownScanner(file: file)
+        let prefix = try late.scanBatch(maximumBytes: 64, maximumBlocks: 1)
+        precondition(prefix.blocks.count == 1 && late.references.isEmpty && !prefix.isAtEnd)
+        let block = prefix.blocks[0]
+        let fragment = try file.fragment(for: block)
+        let unresolved = ParsedBlock(block, source: fragment, references: late.references)
+        precondition(unresolved.mayUseReferences && destinations(unresolved) == ["direct.md"])
+        while !(try late.scanBatch(maximumBytes: 64, maximumBlocks: 1)).isAtEnd { }
+        checkResolved(ParsedBlock(block, source: fragment, references: late.references))
+    }
+    do {
         // Force rolling-window boundaries and a saturated descriptor budget.
         let url = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
             .appendingPathComponent("structure-window.md")

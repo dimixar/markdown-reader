@@ -51,6 +51,10 @@ struct ParsedBlock: Sendable {
         var raw = source.text(block)
         if raw.last?.isNewline == true { raw.removeLast() }
         spans = []
+        if block.isLiteral {
+            spans = [Span(text: raw)]
+            return
+        }
         if block.kind == .paragraph, !block.isContinuation, !block.continues,
            raw.hasPrefix("![") || raw.hasPrefix(" "), let image = StandaloneImage(raw) {
             localImage = image
@@ -70,20 +74,14 @@ struct ParsedBlock: Sendable {
                 raw = end == raw.endIndex ? "" : String(raw[raw.index(after: end)...])
             }
         case .code:
-            if block.isIndentedCode {
-                raw = raw.split(separator: "\n", omittingEmptySubsequences: false).map { line in
-                    if line.hasPrefix("    ") { return line.dropFirst(4) }
-                    if line.hasPrefix("\t") { return line.dropFirst() }
-                    return line
-                }.joined(separator: "\n")
-            }
+            if block.isIndentedCode { raw = Self.dedentedCode(raw, startsMidLine: block.startsMidLine) }
             spans = [Span(text: raw)]
             return
         case .rule: return
         default: break
         }
 
-        mayUseReferences = raw.contains("[")
+        mayUseReferences = raw.utf8.contains(91)
         if let header = block.tableHeader {
             guard header.columns <= 128 else { spans = [Span(text: raw)]; return }
             // Supply the original schema even when seeking directly into the
@@ -223,25 +221,68 @@ struct ParsedBlock: Sendable {
         return true
     }
 
+    /// Strip one four-column indent per physical line. A fragment that starts
+    /// inside a long line carries the remaining whitespace as content.
+    private static func dedentedCode(_ raw: String, startsMidLine: Bool) -> String {
+        var input = raw
+        return input.withUTF8 { bytes in
+            var output: [UInt8] = []
+            output.reserveCapacity(bytes.count)
+            var cursor = 0
+            var atLineStart = !startsMidLine
+            while cursor < bytes.count {
+                if atLineStart {
+                    var end = cursor
+                    while end < bytes.count && end - cursor < 4 && bytes[end] == 32 { end += 1 }
+                    if end - cursor == 4 { cursor = end }
+                    else if end < bytes.count && bytes[end] == 9 { cursor = end + 1 }
+                }
+                let content = cursor
+                while cursor < bytes.count && bytes[cursor] != 10 && bytes[cursor] != 13 { cursor += 1 }
+                if cursor < bytes.count {
+                    let cr = bytes[cursor] == 13
+                    cursor += 1
+                    if cr && cursor < bytes.count && bytes[cursor] == 10 { cursor += 1 }
+                }
+                output.append(contentsOf: bytes[content..<cursor])
+                atLineStart = true
+            }
+            return String(decoding: output, as: UTF8.self)
+        }
+    }
+
     // Let Foundation handle full, collapsed and shortcut reference syntax.
     // Append only candidate definitions present in this one bounded fragment,
     // never the entire global dictionary. Literal code stays literal.
     private static func withDefinitions(_ raw: String, references: [String: String]) -> String {
-        guard !references.isEmpty, raw.contains("[") else { return raw }
+        guard !references.isEmpty, raw.utf8.contains(91) else { return raw }
         // A 4 KiB fragment can reference hundreds of distinct long destinations.
         // Bound what we hand Foundation; excess labels remain readable as source.
         var remaining = 64 * 1024
         var seen = Set<String>()
         var result = raw
-        for candidate in raw.split(separator: "[", omittingEmptySubsequences: false).dropFirst() {
-            guard let end = candidate.firstIndex(of: "]") else { continue }
-            let label = String(candidate[..<end])
-            let key = MarkdownScanner.normalizedLabel(label)
-            guard let url = references[key], seen.insert(key).inserted else { continue }
-            let cost = "\n\n[]: <>".utf8.count + label.utf8.count + url.utf8.count
-            guard cost <= remaining else { continue }
-            remaining -= cost
-            result += "\n\n[\(label)]: <\(url)>"
+        var input = raw
+        input.withUTF8 { bytes in
+            var candidate: Int?
+            var cursor = 0
+            while cursor < bytes.count {
+                let position = cursor, byte = bytes[cursor]
+                cursor += 1
+                if byte == 92 && cursor < bytes.count { cursor += 1; continue }
+                if byte == 91 { candidate = cursor; continue }
+                guard byte == 93, let start = candidate else { continue }
+                candidate = nil
+                let length = position - start
+                guard (1...999).contains(length) else { continue }
+                // Match scanner boundaries and its raw (still escaped) label key.
+                let label = String(decoding: bytes[start..<position], as: UTF8.self)
+                let key = MarkdownScanner.normalizedLabel(label)
+                guard let url = references[key], seen.insert(key).inserted else { continue }
+                let cost = "\n\n[]: <>".utf8.count + length + url.utf8.count
+                guard cost <= remaining else { continue }
+                remaining -= cost
+                result += "\n\n[\(label)]: <\(url)>"
+            }
         }
         return result
     }

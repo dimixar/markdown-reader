@@ -296,6 +296,54 @@ func testScanner() throws {
     }
 
     do {
+        // A backtick just beyond the structural read invalidates the opening
+        // info string; replay source, not a fence that swallows later headings.
+        for size in [64, Block.maximumBytes] {
+            let opening = "```" + String(repeating: "a", count: size - 4) + "🙂```\r\n"
+            let result = collect(opening + "# After\n", limit: size)
+            precondition(result.scanner.fences.isEmpty && result.scanner.headings["after"] == opening.utf8.count)
+            precondition(result.blocks.dropLast().allSatisfy(\.isLiteral))
+            precondition(result.blocks.dropLast().map { result.source.text($0) }.joined() == opening)
+            for spaces in (size - 5)...(size - 3) {
+                let ending = "```" + String(repeating: " ", count: spaces) + "\r\n"
+                let body = String(repeating: "a\n", count: 40)
+                let document = "```\n" + body + ending + "# Outside\n"
+                let closed = collect(document, limit: size)
+                precondition(closed.scanner.headings["outside"] != nil && closed.scanner.fences[0].isClosed)
+                precondition(closed.source.text(closed.scanner.fences[0].bodyRange) == body)
+                precondition(!closed.blocks.contains { $0.kind == .code && $0.range.isEmpty })
+            }
+            // Marker runs also span fragments. A shorter closer is literal code.
+            let marker = String(repeating: "~", count: size + 8)
+            let short = String(marker.dropLast()) + "\n"
+            let long = collect(marker + "\n" + short + marker + "\n# Done", limit: size)
+            precondition(long.scanner.headings["done"] != nil && long.scanner.fences[0].isClosed)
+            precondition(long.blocks.dropLast().map { long.source.text($0) }.joined() == short)
+        }
+    }
+
+    do {
+        let table = "Name | Value\n--- | ---\n| ## OK | Yes |\n1. Two | Three\n"
+        let cases: [(String, Block.Kind)] = [("## Install | Update\n", .heading(2)),
+            ("> A | B\n", .quote), ("```a|b\ncode\n```\n", .code), ("~~~a|b\nx\n~~~\n", .code), ("---\n", .rule)]
+        for (next, kind) in cases {
+            let result = collect(table + next, limit: 64)
+            precondition(result.blocks.map(\.kind) == [.table, kind])
+            precondition(result.source.text(result.blocks[0]) == table)
+            if kind == .heading(2) { precondition(result.scanner.headings["install-update"] == table.utf8.count) }
+        }
+        for start in ["> Quote\n", "> [!NOTE]\n> Quote\n"] {
+            for blank in [">\n", "  > \t\r\n", ">" + String(repeating: " ", count: 130) + "\r"] {
+                let text = start + String(repeating: "> word\n", count: 6) + "lazy\n" + blank
+                let result = collect(text + "Normal prose.\n", limit: 64)
+                precondition(result.blocks.last?.kind == .paragraph)
+                precondition(result.blocks.last?.range.lowerBound == text.utf8.count)
+                precondition(result.blocks.dropLast().allSatisfy { $0.kind == result.blocks[0].kind })
+            }
+        }
+    }
+
+    do {
         // Demand-based callers can stop after one descriptor; no later heading
         // or reference should have been indexed eagerly by next().
         let prefix = "First paragraph.\n\n"

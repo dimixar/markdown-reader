@@ -95,6 +95,9 @@ struct Block: Sendable, Equatable {
         static let continuation = Self(rawValue: 1 << 0)
         static let continues = Self(rawValue: 1 << 1)
         static let indentedCode = Self(rawValue: 1 << 2)
+        // Bits 3...5 store the callout type.
+        static let startsMidLine = Self(rawValue: 1 << 6)
+        static let literal = Self(rawValue: 1 << 7)
     }
 
     static let maximumLineCount = Int(UInt32.max)
@@ -115,12 +118,15 @@ struct Block: Sendable, Equatable {
     var continues: Bool { flags.contains(.continues) }
     /// Only true for four-column indented code, never for fenced contents.
     var isIndentedCode: Bool { flags.contains(.indentedCode) }
+    var startsMidLine: Bool { flags.contains(.startsMidLine) }
+    var isLiteral: Bool { flags.contains(.literal) }
     var callout: Callout? { Callout(rawValue: (flags.rawValue >> 3) & 7) }
     var calloutTitle: String? { callout?.title }
 
     init(range: Range<Int>, kind: Kind, lineCount: Int = 1,
          isContinuation: Bool = false, continues: Bool = false, isIndentedCode: Bool = false,
-         tableHeader: TableHeader? = nil, graphic: GraphicKind? = nil, callout: Callout? = nil) {
+         tableHeader: TableHeader? = nil, graphic: GraphicKind? = nil, callout: Callout? = nil,
+         startsMidLine: Bool = false, isLiteral: Bool = false) {
         guard let storedLineCount = UInt32(exactly: lineCount) else {
             preconditionFailure("Block line count must be nonnegative and fit its descriptor")
         }
@@ -136,6 +142,8 @@ struct Block: Sendable, Equatable {
         if isContinuation { flags.insert(.continuation) }
         if continues { flags.insert(.continues) }
         if isIndentedCode { flags.insert(.indentedCode) }
+        if startsMidLine { flags.insert(.startsMidLine) }
+        if isLiteral { flags.insert(.literal) }
         if let callout { flags.formUnion(Flags(rawValue: callout.rawValue << 3)) }
         self.flags = flags
     }
@@ -266,7 +274,11 @@ struct MarkdownScanner: Sendable {
     private var headingBytes = 0
     private var referenceBytes = 0
     private var blockLimit: ScanLimitExceeded?
-    private(set) var offset = 0
+    // Invalid long delimiters may replay literal ranges once. Report a monotonic
+    // high-water mark to file clients while that replay emits descriptors.
+    private var cursor = 0
+    private var probeHighWater = 0
+    var offset: Int { max(cursor, probeHighWater) }
     private(set) var headings: [String: Int] = [:]
     private(set) var references: [String: String] = [:]
     private(set) var incompleteMetadata: MetadataLimitHits = []
@@ -299,6 +311,7 @@ struct MarkdownScanner: Sendable {
     private struct Continuation: Sendable {
         let mode: Mode
         let midLine: Bool
+        var allowsLazyQuote = true
     }
 
     private struct Line {
@@ -315,8 +328,21 @@ struct MarkdownScanner: Sendable {
         let lineCount: Int
     }
 
+    // A delimiter line can outlive a file window. Keep only the first range
+    // and syntax state. A closer also holds back the last body descriptor so
+    // it can finish that fragment without inventing an empty continuation.
+    private struct FenceProbe: Sendable {
+        let first: Range<Int>
+        let fence: Fence
+        var markers: Int
+        var inMarkers: Bool
+        let body: Block?
+        let language: String?
+    }
+
     private var continuation: Continuation?
-    private var skippingFenceInfo: Fence?
+    private var fenceProbe: FenceProbe?
+    private var literalFenceInfo = false
     private var slugCounts: [String: Int] = [:]
     // Paragraph interruption and the following next() may inspect the same line.
     // Cache the result (including a failed candidate) without retaining source text.
@@ -343,7 +369,7 @@ struct MarkdownScanner: Sendable {
 
     private mutating func skipBOM(in data: Data) {
         // A UTF-8 BOM is not Markdown content. Offsets remain source-relative.
-        if data.prefix(3).elementsEqual([0xEF, 0xBB, 0xBF]) { offset = 3 }
+        if data.prefix(3).elementsEqual([0xEF, 0xBB, 0xBF]) { cursor = 3 }
     }
 
     /// In-memory scan, returning nil at EOF or cancellation.
@@ -353,7 +379,11 @@ struct MarkdownScanner: Sendable {
         }
         if Task.isCancelled { return nil }
         return source.data.withUnsafeBytes { raw in
-            scan(Bytes(storage: raw, origin: 0, count: raw.count), stopAt: raw.count)
+            let bytes = Bytes(storage: raw, origin: 0, count: raw.count)
+            repeat {
+                if let block = scan(bytes, stopAt: raw.count) { return block }
+            } while fenceProbe != nil && !Task.isCancelled
+            return nil
         }
     }
 
@@ -367,15 +397,16 @@ struct MarkdownScanner: Sendable {
         precondition(maximumBytes > 0 && maximumBlocks > 0)
         try Task.checkCancellation()
         if let blockLimit { throw blockLimit }
-        guard offset < file.length else {
+        guard cursor < file.length else {
             try file.validateUnchanged()
             return ScanBatch(blocks: [], isAtEnd: true, bytesRead: 0)
         }
 
-        let requestedEnd = offset + min(maximumBytes, file.length - offset,
+        if fenceProbe != nil { probeHighWater = cursor }
+        let requestedEnd = cursor + min(maximumBytes, file.length - cursor,
                                         SourceFile.maximumReadBytes - Self.fileLookahead)
         let bytesRead: Int
-        if let window, window.origin <= offset, window.scanEnd(fileLength: file.length) > offset {
+        if let window, window.origin <= cursor, window.scanEnd(fileLength: file.length) > cursor {
             try file.validateUnchanged()
             bytesRead = 0
         } else {
@@ -383,12 +414,12 @@ struct MarkdownScanner: Sendable {
         }
         let current = window!
         let stopAt = min(requestedEnd, current.scanEnd(fileLength: file.length))
-        if offset == 0 { skipBOM(in: current.data) }
+        if cursor == 0 { skipBOM(in: current.data) }
         var blocks: [Block] = []
         current.data.withUnsafeBytes { raw in
             let bytes = Bytes(storage: raw, origin: current.origin, count: file.length)
-            while offset < stopAt && blocks.count < maximumBlocks {
-                let batchOffset = offset
+            while cursor < stopAt && blocks.count < maximumBlocks {
+                let batchOffset = cursor
                 guard let block = scan(bytes, stopAt: stopAt) else { break }
                 guard emittedBlocks < limits.blocks else {
                     blockLimit = ScanLimitExceeded(limit: limits.blocks, offset: max(batchOffset, block.range.lowerBound))
@@ -396,10 +427,12 @@ struct MarkdownScanner: Sendable {
                 }
                 blocks.append(block)
                 emittedBlocks += 1
+                // An invalid long delimiter can require a previous window.
+                if cursor < current.origin { break }
             }
         }
         try file.validateUnchanged()
-        let isAtEnd = blockLimit == nil && offset == file.length
+        let isAtEnd = blockLimit == nil && cursor == file.length
         if isAtEnd || blockLimit != nil { window = nil }
         if blocks.isEmpty, let blockLimit { throw blockLimit }
         return ScanBatch(blocks: blocks, isAtEnd: isAtEnd, bytesRead: bytesRead)
@@ -409,17 +442,28 @@ struct MarkdownScanner: Sendable {
         let end = scanEnd + min(Self.fileLookahead, file.length - scanEnd)
         let carriedEnd: Int
         var data: Data
-        if let window, window.origin <= offset, offset < window.end {
+        var prefixBytes = 0
+        if let window, cursor < window.end, window.origin < end {
             carriedEnd = min(window.end, end)
-            data = window.data.subdata(in: (offset - window.origin)..<(carriedEnd - window.origin))
+            if cursor < window.origin {
+                // A failed delimiter probe can replay from behind the window.
+                // Read the gap, but reuse the overlap (including read-ahead).
+                data = try file.read(cursor..<window.origin)
+                prefixBytes = data.count
+                data.append(window.data.prefix(carriedEnd - window.origin))
+            } else {
+                data = window.data.subdata(in: (cursor - window.origin)..<(carriedEnd - window.origin))
+            }
         } else {
-            carriedEnd = offset
+            carriedEnd = cursor
             data = Data()
         }
-        let fresh = try file.read(carriedEnd..<end)
-        if data.isEmpty { data = fresh } else { data.append(fresh) }
-        window = Window(data: data, origin: offset)
-        return fresh.count
+        if carriedEnd < end {
+            let fresh = try file.read(carriedEnd..<end)
+            if data.isEmpty { data = fresh } else { data.append(fresh) }
+        }
+        window = Window(data: data, origin: cursor)
+        return prefixBytes + (end - carriedEnd)
     }
 
     static func normalizedLabel(_ label: String) -> String {
@@ -429,48 +473,43 @@ struct MarkdownScanner: Sendable {
     }
 
     private mutating func scan(_ bytes: Bytes, stopAt: Int) -> Block? {
-        while offset < stopAt {
+        while cursor < stopAt {
             if Task.isCancelled { return nil }
-            // A fence's info line may span arbitrarily many windows. Preserve
-            // the fence and continue skipping in the next batch without
-            // treating a temporary window edge as the end of the line.
-            if let fence = skippingFenceInfo {
-                let remainder = readLine(bytes, at: offset, budget: maximumBlockBytes)
-                offset = remainder.end
-                if remainder.complete {
-                    skippingFenceInfo = nil
-                    if let i = activeFence { fences[i].bodyRange = offset..<offset }
-                    return scanCode(bytes, fence: fence, isContinuation: false, midLine: false)
-                }
-                continue
+            if fenceProbe != nil { return resumeFenceProbe(bytes, stopAt: stopAt) }
+            if literalFenceInfo {
+                let line = readLine(bytes, at: cursor, budget: maximumBlockBytes)
+                cursor = line.end
+                literalFenceInfo = !line.complete
+                return Block(range: line.start..<line.end, kind: .paragraph, isContinuation: true,
+                             continues: literalFenceInfo, startsMidLine: true, isLiteral: true)
             }
             if let state = continuation {
                 continuation = nil
                 if case .fenced(let fence) = state.mode {
                     return scanCode(bytes, fence: fence, isContinuation: true, midLine: state.midLine)
                 }
-                if let block = scanOrdinary(bytes, mode: state.mode,
-                                            isContinuation: true, midLine: state.midLine) {
+                if let block = scanOrdinary(bytes, mode: state.mode, isContinuation: true,
+                                            midLine: state.midLine, lazyQuote: state.allowsLazyQuote) {
                     return block
                 }
                 continue
             }
 
-            let line = readLine(bytes, at: offset, budget: maximumBlockBytes)
+            let line = readLine(bytes, at: cursor, budget: maximumBlockBytes)
             if !checkedFrontMatter {
                 checkedFrontMatter = true
                 if let end = frontMatterEnd(bytes, opening: line) {
-                    offset = end
+                    cursor = end
                     return Block(range: line.start..<end, kind: .frontMatter)
                 }
             }
             if isBlank(bytes, line) {
-                offset = line.end
+                cursor = line.end
                 continue
             }
             if let definition = referenceDefinition(bytes, line) {
                 indexReference(bytes, label: definition.label, destination: definition.destination)
-                offset = definition.end
+                cursor = definition.end
                 continue
             }
             if let fence = openingFence(bytes, line) {
@@ -480,23 +519,25 @@ struct MarkdownScanner: Sendable {
                 }
                 if Task.isCancelled { return nil }
                 // Index only ordinary fenced code; graphics retain their existing path.
-                beginFence(bytes, line, fence)
-                // Skip an unusually long info string in bounded, cancellable steps.
-                offset = line.end
+                let language = fenceLanguage(bytes, line, fence)
+                cursor = line.end
                 if line.complete {
+                    beginFence(id: line.start, language: language)
                     return scanCode(bytes, fence: fence, isContinuation: false, midLine: false)
                 }
-                skippingFenceInfo = fence
+                fenceProbe = FenceProbe(first: line.start..<line.end, fence: fence, markers: fence.length,
+                                        inMarkers: contentStart(bytes, line) + fence.length == line.contentEnd,
+                                        body: nil, language: language)
                 continue
             }
             if let match = displayMath(bytes, line) { return emitGraphic(match, kind: .math) }
             if Task.isCancelled { return nil }
             if let level = atxLevel(bytes, line) {
-                indexHeading(bytes, range: headingText(bytes, line), offset: line.start)
+                indexHeading(bytes, range: headingText(bytes, line), offset: line.start, complete: line.complete)
                 return scanOrdinary(bytes, mode: .heading(level), isContinuation: false, midLine: false)
             }
             if isRule(bytes, line) {
-                offset = line.end
+                cursor = line.end
                 return Block(range: line.start..<line.end, kind: .rule)
             }
             let mode: Mode
@@ -553,10 +594,8 @@ struct MarkdownScanner: Sendable {
         return Block.Callout(marker: String(decoding: bytes[line.content], as: UTF8.self))
     }
 
-    private mutating func beginFence(_ bytes: Bytes, _ line: Line, _ fence: Fence) {
-        activeFence = nil
-        let cap = limits?.fences ?? 200_000
-        guard fences.count < cap else { incompleteMetadata.insert(.fences); return }
+    private func fenceLanguage(_ bytes: Bytes, _ line: Line, _ fence: Fence) -> String? {
+        if fences.count >= (limits?.fences ?? 200_000) { return nil }
         var start = contentStart(bytes, line) + fence.length
         while start < line.contentEnd && (bytes[start] == 32 || bytes[start] == 9) { start += 1 }
         var end = start
@@ -578,8 +617,16 @@ struct MarkdownScanner: Sendable {
         case "cpp", "c++": language = "cpp"
         default: language = nil
         }
+        return language
+    }
+
+    private mutating func beginFence(id: Int, language: String?) {
+        activeFence = nil
+        if let limits, emittedBlocks >= limits.blocks { return }
+        let cap = limits?.fences ?? 200_000
+        guard fences.count < cap else { incompleteMetadata.insert(.fences); return }
         activeFence = fences.count
-        fences.append(FenceDescriptor(id: line.start, bodyRange: line.end..<line.end,
+        fences.append(FenceDescriptor(id: id, bodyRange: cursor..<cursor,
                                       language: language, isClosed: false, isComplete: false))
     }
 
@@ -593,66 +640,140 @@ struct MarkdownScanner: Sendable {
 
     private mutating func emitGraphic(_ match: GraphicMatch, kind: GraphicKind) -> Block? {
         guard !Task.isCancelled else { return nil }
-        offset = match.end
+        cursor = match.end
         return Block(range: match.range, kind: .code, lineCount: match.lineCount, graphic: kind)
+    }
+
+    // Called only for an incomplete line at a physical line boundary.
+    private mutating func probeCloser(_ bytes: Bytes, _ line: Line, _ fence: Fence,
+                                      start: Int, lineCount: Int, isContinuation: Bool) -> Bool {
+        guard indent(bytes, line) < 4 else { return false }
+        let first = contentStart(bytes, line)
+        var end = first
+        while end < line.contentEnd && bytes[end] == fence.marker { end += 1 }
+        let inMarkers = end == line.contentEnd
+        if !inMarkers {
+            guard end - first >= fence.length,
+                  bytes[end..<line.contentEnd].allSatisfy({ $0 == 32 || $0 == 9 }) else { return false }
+        }
+        let body = Block(range: start..<line.start, kind: .code, lineCount: lineCount,
+                         isContinuation: isContinuation)
+        fenceProbe = FenceProbe(first: line.start..<line.end, fence: fence, markers: end - first,
+                                inMarkers: inMarkers, body: body, language: nil)
+        cursor = line.end
+        return true
+    }
+
+    private mutating func resumeFenceProbe(_ bytes: Bytes, stopAt: Int) -> Block? {
+        var probe = fenceProbe!
+        while cursor < stopAt {
+            if Task.isCancelled { return nil }
+            let line = readLine(bytes, at: cursor, budget: maximumBlockBytes)
+            var i = line.start
+            if probe.inMarkers {
+                while i < line.contentEnd && bytes[i] == probe.fence.marker { i += 1 }
+                probe.markers += i - line.start
+                probe.inMarkers = i == line.contentEnd
+            }
+            cursor = line.end
+            if let body = probe.body {
+                let enough = probe.markers >= probe.fence.length
+                if (!enough && (!probe.inMarkers || line.complete))
+                    || bytes[i..<line.contentEnd].contains(where: { $0 != 32 && $0 != 9 }) {
+                    return rejectFenceProbe(probe)
+                }
+                if line.complete {
+                    fenceProbe = nil
+                    finishFence(at: probe.first.lowerBound, closed: true)
+                    return body
+                }
+            } else {
+                if probe.fence.marker == 96 && bytes[i..<line.contentEnd].contains(96) {
+                    return rejectFenceProbe(probe)
+                }
+                if line.complete {
+                    fenceProbe = nil
+                    beginFence(id: probe.first.lowerBound, language: probe.language)
+                    let fence = Fence(marker: probe.fence.marker, length: probe.markers)
+                    return scanCode(bytes, fence: fence, isContinuation: false, midLine: false)
+                }
+            }
+        }
+        fenceProbe = probe
+        return nil
+    }
+
+    // Only failed probes replay bytes. Emit the already-known first range now,
+    // then resume at a scalar boundary without probing the same line again.
+    private mutating func rejectFenceProbe(_ probe: FenceProbe) -> Block {
+        fenceProbe = nil
+        guard let body = probe.body else {
+            cursor = probe.first.upperBound
+            literalFenceInfo = true
+            return Block(range: probe.first, kind: .paragraph, continues: true, isLiteral: true)
+        }
+        let range = body.range.isEmpty ? probe.first : body.range
+        cursor = range.upperBound
+        continuation = Continuation(mode: .fenced(probe.fence), midLine: true)
+        if let i = activeFence { fences[i].bodyRange = fences[i].bodyRange.lowerBound..<cursor }
+        return Block(range: range, kind: .code, lineCount: max(1, body.lineCount),
+                     isContinuation: body.isContinuation, continues: true)
     }
 
     private mutating func scanCode(_ bytes: Bytes, fence: Fence,
                                    isContinuation: Bool, midLine: Bool) -> Block? {
-        let start = offset
+        // scanBatch must still distinguish an overflow block from genuine EOF
+        // after trailing definitions. Don't let a rejected continuation extend
+        // or complete a copyable range past the last admitted code fragment.
+        if let limits, emittedBlocks >= limits.blocks { activeFence = nil }
+        let start = cursor
         var lineCount = 0
         var isMidLine = midLine
-        while offset < bytes.count, lineCount < Self.maximumCodeLines {
+        while cursor < bytes.count {
             if Task.isCancelled { return nil }
-            let budget = maximumBlockBytes - (offset - start)
-            if budget < 4 && offset > start { break }
-            // Recognize a closing fence using full structural lookahead, even if
-            // only one or two bytes remain in this fragment's content budget.
-            let fullLine = readLine(bytes, at: offset, budget: maximumBlockBytes)
-            if !isMidLine && closingFence(bytes, fullLine, fence) {
-                let contentEnd = offset
-                offset = fullLine.end
-                finishFence(at: contentEnd, closed: true)
-                return Block(range: start..<contentEnd, kind: .code, lineCount: lineCount,
-                             isContinuation: isContinuation)
+            // Check for a closer even at the exact byte/line cap: it belongs
+            // to this fragment and must not generate an empty continuation.
+            let line = readLine(bytes, at: cursor, budget: maximumBlockBytes)
+            if !isMidLine {
+                if closingFence(bytes, line, fence) {
+                    cursor = line.end
+                    finishFence(at: line.start, closed: true)
+                    return Block(range: start..<line.start, kind: .code, lineCount: lineCount,
+                                 isContinuation: isContinuation)
+                }
+                if !line.complete && probeCloser(bytes, line, fence, start: start,
+                                                 lineCount: lineCount, isContinuation: isContinuation) {
+                    return nil
+                }
             }
-            // Keep normal lines intact across layout fragments. Only a single
-            // oversized line needs to be broken in the middle.
-            if fullLine.end - offset > budget { break }
-            offset = fullLine.end
+            let budget = maximumBlockBytes - (cursor - start)
+            if lineCount == Self.maximumCodeLines || budget < 4 || line.end - cursor > budget {
+                continuation = Continuation(mode: .fenced(fence), midLine: isMidLine)
+                break
+            }
+            cursor = line.end
             lineCount += 1
-            isMidLine = !fullLine.complete
+            isMidLine = !line.complete
         }
         guard !Task.isCancelled else { return nil }
-        if offset < bytes.count {
-            // Avoid an empty continuation fragment when a closer follows the cap.
-            let nextLine = readLine(bytes, at: offset, budget: maximumBlockBytes)
-            if !isMidLine && closingFence(bytes, nextLine, fence) {
-                let contentEnd = offset
-                offset = nextLine.end
-                finishFence(at: contentEnd, closed: true)
-                return Block(range: start..<contentEnd, kind: .code, lineCount: lineCount,
-                             isContinuation: isContinuation)
-            }
-            continuation = Continuation(mode: .fenced(fence), midLine: isMidLine)
-        }
         if let i = activeFence {
-            fences[i].bodyRange = fences[i].bodyRange.lowerBound..<offset
-            if offset == bytes.count { finishFence(at: offset, closed: false) }
+            fences[i].bodyRange = fences[i].bodyRange.lowerBound..<cursor
+            if cursor == bytes.count { finishFence(at: cursor, closed: false) }
         }
-        return Block(range: start..<min(offset, start + maximumBlockBytes), kind: .code,
-                     lineCount: lineCount, isContinuation: isContinuation,
-                     continues: continuation != nil)
+        return Block(range: start..<cursor, kind: .code, lineCount: lineCount,
+                     isContinuation: isContinuation, continues: continuation != nil)
     }
 
     private mutating func scanOrdinary(_ bytes: Bytes, mode: Mode,
-                                       isContinuation: Bool, midLine: Bool) -> Block? {
-        let start = offset
+                                       isContinuation: Bool, midLine: Bool, lazyQuote: Bool = true) -> Block? {
+        let start = cursor
         var lineCount = 0
         var isMidLine = midLine
         // A short row of empty cells is cheap in bytes, but not in text views.
         // Bound both dimensions of work before it reaches the main actor.
         var tableHeader: Block.TableHeader?
+        var literalRow = false
+        var allowsLazyQuote = lazyQuote
         var maxLines = Int.max
         if case .table(let header) = mode {
             tableHeader = header
@@ -660,36 +781,55 @@ struct MarkdownScanner: Sendable {
         } else if case .indentedCode = mode {
             maxLines = Self.maximumCodeLines
         }
-        while offset < bytes.count, lineCount < maxLines {
+        while cursor < bytes.count, lineCount < maxLines {
             if Task.isCancelled { return nil }
-            let remaining = maximumBlockBytes - (offset - start)
-            if remaining < 4 && offset > start { break }
-            let fullLine = readLine(bytes, at: offset, budget: maximumBlockBytes)
-            if offset != start || isContinuation {
-                if !isMidLine && !belongs(bytes, fullLine, to: mode) { break }
+            let remaining = maximumBlockBytes - (cursor - start)
+            if remaining < 4 && cursor > start { break }
+            let fullLine = readLine(bytes, at: cursor, budget: maximumBlockBytes)
+            if cursor != start || isContinuation {
+                if !isMidLine && !belongs(bytes, fullLine, to: mode, allowsLazyQuote: allowsLazyQuote) { break }
                 if case .paragraph = mode, !isMidLine,
                    let level = setextLevel(bytes, fullLine), !isContinuation {
-                    let titleEnd = offset
+                    let titleEnd = cursor
                     let rangeEnd = fullLine.end - start <= maximumBlockBytes ? fullLine.end : titleEnd
-                    offset = fullLine.end
+                    cursor = fullLine.end
                     indexHeading(bytes, range: start..<titleEnd, offset: start)
                     return Block(range: start..<rangeEnd, kind: .heading(level), lineCount: lineCount + 1)
                 }
             }
-            if fullLine.end - offset > remaining { break }
-            offset = fullLine.end
+            if fullLine.end - cursor > remaining { break }
+            // A synthetic table header would shift the tail of a long cell into
+            // column one. Isolate *every* piece of that row, up to its newline.
+            if tableHeader != nil && (isMidLine || !fullLine.complete) {
+                if cursor != start { break }
+                literalRow = true
+            }
+            switch mode {
+            case .quote, .callout:
+                // A marked blank ends lazy continuation. Carry the decision
+                // across oversized whitespace until the physical line ends.
+                if isMidLine {
+                    allowsLazyQuote = allowsLazyQuote || bytes[fullLine.content].contains { $0 != 32 && $0 != 9 }
+                } else if isQuote(bytes, fullLine) {
+                    let body = (contentStart(bytes, fullLine) + 1)..<fullLine.contentEnd
+                    allowsLazyQuote = bytes[body].contains { $0 != 32 && $0 != 9 }
+                }
+            default: break
+            }
+            cursor = fullLine.end
             lineCount += 1
             isMidLine = !fullLine.complete
+            if literalRow { break }
             if case .heading = mode, fullLine.complete { break }
         }
-        guard offset > start, !Task.isCancelled else { return nil }
-        if offset < bytes.count {
-            let line = readLine(bytes, at: offset, budget: maximumBlockBytes)
-            if isMidLine || belongs(bytes, line, to: mode) {
+        guard cursor > start, !Task.isCancelled else { return nil }
+        if cursor < bytes.count {
+            let line = readLine(bytes, at: cursor, budget: maximumBlockBytes)
+            if isMidLine || belongs(bytes, line, to: mode, allowsLazyQuote: allowsLazyQuote) {
                 if case .heading = mode, !isMidLine {
                     // A heading ends at the physical newline, never at the next heading.
                 } else {
-                    continuation = Continuation(mode: mode, midLine: isMidLine)
+                    continuation = Continuation(mode: mode, midLine: isMidLine, allowsLazyQuote: allowsLazyQuote)
                 }
             }
         }
@@ -698,12 +838,13 @@ struct MarkdownScanner: Sendable {
         if case .indentedCode = mode { indented = true } else { indented = false }
         let callout: Block.Callout?
         if case .callout(let type) = mode { callout = type } else { callout = nil }
-        return Block(range: start..<offset, kind: mode.kind, lineCount: lineCount,
+        return Block(range: start..<cursor, kind: literalRow ? .paragraph : mode.kind, lineCount: lineCount,
                      isContinuation: isContinuation, continues: continuation != nil,
-                     isIndentedCode: indented, tableHeader: tableHeader, callout: callout)
+                     isIndentedCode: indented, tableHeader: literalRow ? nil : tableHeader, callout: callout,
+                     startsMidLine: midLine, isLiteral: literalRow)
     }
 
-    private mutating func belongs(_ bytes: Bytes, _ line: Line, to mode: Mode) -> Bool {
+    private mutating func belongs(_ bytes: Bytes, _ line: Line, to mode: Mode, allowsLazyQuote: Bool) -> Bool {
         if isBlank(bytes, line) { return false }
         switch mode {
         case .paragraph:
@@ -716,12 +857,21 @@ struct MarkdownScanner: Sendable {
         case .list:
             return isList(bytes, line) || indent(bytes, line) >= 2
         case .quote, .callout:
-            return isQuote(bytes, line) || (indent(bytes, line) < 4 && atxLevel(bytes, line) == nil
+            return isQuote(bytes, line) || (allowsLazyQuote && indent(bytes, line) < 4 && atxLevel(bytes, line) == nil
                 && openingFence(bytes, line) == nil && !isRule(bytes, line) && !isList(bytes, line)
                 && tableHeader(bytes, line) == nil && referenceDefinition(bytes, line) == nil
                 && displayMath(bytes, line) == nil)
         case .table:
-            return containsPipe(bytes, line)
+            // Explicitly fenced rows and numeric first cells keep their normal
+            // meaning. A pipe in a new heading, quote or fence is not a cell.
+            guard containsPipe(bytes, line) else { return false }
+            let start = contentStart(bytes, line)
+            switch bytes[start] {
+            case 35: return atxLevel(bytes, line) == nil
+            case 62: return !isQuote(bytes, line)
+            case 96, 126: return openingFence(bytes, line) == nil
+            default: return true // A thematic rule cannot contain a pipe.
+            }
         case .indentedCode:
             return indent(bytes, line) >= 4
         case .heading:
@@ -811,6 +961,39 @@ struct MarkdownScanner: Sendable {
             while end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9) { end -= 1 }
         } else { end = beforeHashes }
         return start..<end
+    }
+
+    // Only a whole, plain [label](destination) title gets a label-only slug.
+    // Leave ambiguous syntax on the existing path; do not parse inline Markdown here.
+    private func headingSlugRange(_ bytes: Bytes, _ range: Range<Int>) -> Range<Int> {
+        var start = range.lowerBound, end = range.upperBound
+        // Setext includes leading indentation and a trailing newline; ATX is trimmed.
+        while start < end && bytes[start] == 32 { start += 1 }
+        guard start < end, bytes[start] == 91 else { return range }
+        while end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9
+                              || bytes[end - 1] == 10 || bytes[end - 1] == 13) { end -= 1 }
+        guard end - start >= 6, bytes[end - 1] == 41 else { return range }
+        let label = start + 1
+        var close = label
+        while close < end && bytes[close] != 93 {
+            switch bytes[close] {
+            case 0...31, 60, 62, 91, 92, 96: return range
+            default: close += 1
+            }
+        }
+        guard close > label, bytes[label] != 32, bytes[close - 1] != 32,
+              end - close >= 4, bytes[close + 1] == 40 else { return range }
+        for byte in bytes[(close + 2)..<(end - 1)] {
+            switch byte {
+            case 0...32, 40, 41, 60, 62, 92, 96, 127: return range
+            default: continue
+            }
+        }
+        // Never replace a reachable legacy slug with an empty one.
+        guard String(decoding: bytes[label..<close], as: UTF8.self).unicodeScalars.contains(where: {
+            $0 == "_" || CharacterSet.alphanumerics.contains($0)
+        }) else { return range }
+        return label..<close
     }
 
     private func setextLevel(_ bytes: Bytes, _ line: Line) -> UInt8? {
@@ -1022,7 +1205,7 @@ struct MarkdownScanner: Sendable {
         return Block.TableHeader(range: title.start..<line.end, columns: cells)
     }
 
-    private mutating func indexHeading(_ bytes: Bytes, range: Range<Int>, offset: Int) {
+    private mutating func indexHeading(_ bytes: Bytes, range: Range<Int>, offset: Int, complete: Bool = true) {
         guard !incompleteMetadata.contains(.headings) else { return }
         if let limits {
             // Do not publish an anchor for an extra block that cannot be kept.
@@ -1032,7 +1215,8 @@ struct MarkdownScanner: Sendable {
                 return
             }
         }
-        let title = String(decoding: bytes[range], as: UTF8.self).lowercased()
+        let slugRange = complete ? headingSlugRange(bytes, range) : range
+        let title = String(decoding: bytes[slugRange], as: UTF8.self).lowercased()
         var slug = ""
         // GitHub-like slugs, intentionally not a promise of GitHub's full inline
         // HTML/entity/emoji normalization. Ordinary Unicode letters are retained.

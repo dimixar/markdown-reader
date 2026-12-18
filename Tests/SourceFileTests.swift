@@ -9,6 +9,7 @@ extension ReaderTests {
             defer { try? FileManager.default.removeItem(at: root) }
             blockStorage()
             try sourceScanParity(root)
+            try sourceScanBoundaries(root)
             try sourceScanLimits(root)
             try await sourceReadSafety(root)
         }.value
@@ -135,6 +136,69 @@ extension ReaderTests {
         }
     }
 
+    private static func sourceScanBoundaries(_ root: URL) throws {
+        let invalidInfo = "```" + String(repeating: "abc🙂", count: 20_000) + "```\r\n"
+        let spaces = String(repeating: " ", count: 140_000)
+        let falseClose = "```" + spaces + "not a closer\r\n"
+        let body = "first\r\n" + falseClose + "last\r\n"
+        let closer = "```" + spaces + "\r\n"
+        let table = "| A | B | C |\n| - | - | - |\n"
+        let longRow = "| key | " + String(repeating: "🙂", count: 1_100) + " | $x$ |\n"
+        let throughTable = invalidInfo + "# Before\r\n```sh\r\n" + body + closer
+            + table + longRow + "| next | okay | 3 |\n"
+        let text = throughTable + "## Install | Update\r\n> [!NOTE]\r\n> quote\r\n>" + spaces + "\r\nOutside\n"
+        let data = Data(text.utf8)
+        let url = root.appendingPathComponent("long-lines.md")
+        try data.write(to: url)
+        let file = try SourceFile(url: url)
+        let source = MarkdownSource(data: data)
+        var eager = MarkdownScanner(source: source)
+        var expected: [Block] = []
+        while let block = eager.next() { expected.append(block) }
+        precondition(eager.headings["before"] == invalidInfo.utf8.count)
+        precondition(eager.headings["install-update"] == throughTable.utf8.count)
+        precondition(expected.last?.kind == .paragraph && source.text(expected.last!) == "Outside\n")
+        precondition(expected.filter(\.isLiteral).map { source.text($0) }.joined() == invalidInfo + longRow)
+        precondition(expected.filter { $0.kind == .code }.map { source.text($0) }.joined() == body)
+        // Also expand the budget on replay: the old window then supplies
+        // only the middle of the requested range, between two fresh reads.
+        for (initial, replay) in [(1, 1), (127, 127), (131_072, 131_072), (1, 196_608)] {
+            var scanner = MarkdownScanner(file: file)
+            var blocks: [Block] = []
+            var bytesRead = 0
+            while true {
+                let before = scanner.offset
+                let budget = blocks.isEmpty ? initial : replay
+                let batch = try scanner.scanBatch(maximumBytes: budget, maximumBlocks: 1)
+                precondition(batch.bytesRead <= budget + 64 * 1024)
+                bytesRead += batch.bytesRead
+                blocks.append(contentsOf: batch.blocks)
+                precondition(scanner.offset >= before && blocks.count <= expected.count)
+                if batch.isAtEnd { break }
+                // On an invalid delimiter, replay makes output progress while
+                // the public high-water mark remains at the failed probe.
+                precondition(scanner.offset > before || !batch.blocks.isEmpty)
+            }
+            precondition(blocks == expected && scanner.headings == eager.headings)
+            precondition(scanner.offset == file.length)
+            // Physical reads include window lookahead, not just syntax replay.
+            precondition(bytesRead <= 2 * file.length, "Unexpected rereads for \(initial)/\(replay): \(bytesRead)")
+            precondition(scanner.fences.count == 1 && scanner.fences[0].isClosed && scanner.fences[0].isComplete)
+            let copied = try CodeCopy.text(source: file, bodyRange: scanner.fences[0].bodyRange)
+            precondition(copied == body)
+            for block in blocks.reversed() where block.isLiteral || block.kind == .table {
+                let fragment = try file.fragment(for: block)
+                let parsed = ParsedBlock(block, source: fragment, references: [:])
+                if block.isLiteral {
+                    precondition(parsed.tableRows.isEmpty && !parsed.hasInlineMath)
+                    precondition(String(data: fragment.data, encoding: .utf8) != nil)
+                } else if block.isContinuation {
+                    precondition(parsed.tableRows.first?.map { $0.map(\.text).joined() } == ["next", "okay", "3"])
+                }
+            }
+        }
+    }
+
     private static func sourceScanLimits(_ root: URL) throws {
         func source(_ label: String, _ text: String) throws -> SourceFile {
             let url = root.appendingPathComponent(label + ".md")
@@ -158,6 +222,19 @@ extension ReaderTests {
             preconditionFailure("Expected the hard block cap after the safe batch")
         } catch let error as MarkdownScanner.ScanLimitExceeded {
             precondition(error.limit == 2 && error.offset == "# One\n\n# Two\n\n".utf8.count)
+        }
+
+        let body = String(repeating: "x\n", count: 40)
+        for tail in ["extra\n```\n", "extra\n", "```\n# Outside\n", "```\n\n[d]: /x\n", ""] {
+            let input = try source("copy-limit", "```\n" + body + tail)
+            var limited = MarkdownScanner(file: input, limits: .init(blocks: 1))
+            let batch = try limited.scanBatch(maximumBytes: 4_096, maximumBlocks: 96)
+            precondition(batch.blocks.count == 1 && limited.fences.count == 1)
+            let descriptor = limited.fences[0]
+            precondition(descriptor.isComplete == !tail.hasPrefix("extra"))
+            precondition(descriptor.isClosed == tail.hasPrefix("```"))
+            precondition(descriptor.bodyRange == 4..<(4 + body.utf8.count))
+            if tail.contains("[d]") { precondition(batch.isAtEnd && limited.references["d"] == "/x") }
         }
 
         let row = "[Repeated]: <one>\n\n"

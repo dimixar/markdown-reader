@@ -18,6 +18,7 @@ struct ReaderTests {
         await testTextViewReuse()
         try await testTableLayout()
         try await testTableMathIntegration()
+        try await testLinkedHeadings()
         try await testViewport()
         try await testViewportScheduling()
         try await testGraphicIntegration()
@@ -211,6 +212,86 @@ struct ReaderTests {
                 precondition(text.textContainer == nil && text.superview == nil)
             }
         }
+    }
+
+    @MainActor private static func testLinkedHeadings() async throws {
+        // Only a simple link occupying the whole title changes its anchor.
+        for (markdown, slug) in [
+            ("  [Café 你好](données.md)  \r\n===\r\n", "café-你好"),
+            ("# [foo_bar](guide.md) ##", "foo_bar"),
+            ("# foo_bar", "foo_bar"),
+            ("# [Install](guide.md", "installguidemd"),
+            ("# [Install](guide.md \"Title\")", "installguidemd-title"),
+            ("# [Install [now]](guide.md)", "install-nowguidemd"),
+            ("# `[Install](guide.md)`", "installguidemd"),
+            (#"# \[Install](guide.md)"#, "installguidemd"),
+            (#"# [Install](guide\).md)"#, "installguidemd"),
+            ("# See [Install](guide.md)", "see-installguidemd"),
+            ("# [ ](guide.md)", "guidemd"),
+            ("# [🎉](guide.md)", "guidemd")
+        ] {
+            var scanner = MarkdownScanner(source: MarkdownSource(data: Data(markdown.utf8)))
+            _ = scanner.next()
+            precondition(scanner.headings == [slug: 0], markdown)
+        }
+
+        // A fragment ending in ')' is not necessarily the end of the heading.
+        let path = String(repeating: "a", count: 57)
+        let partial = MarkdownSource(data: Data("# [X](\(path)) more text".utf8))
+        var split = MarkdownScanner(source: partial, maximumBlockBytes: 64)
+        _ = split.next()
+        precondition(split.headings == ["x" + path: 0])
+
+        let filler = String(repeating: "Filler.\n\n", count: 120)
+        let prefix = "[second](#install-1)\n\n"
+        let first = "# [Install](guide.md) ##\n\n" + filler
+        let second = "Install\n=======\n\n" + filler
+        let markdown = prefix + first + second + "# Install-1\n"
+        let url = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("linked-headings.md")
+        try Data(markdown.utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try SourceFile(url: url)
+        var scan = MarkdownScanner(file: file)
+        let opening = try scan.scanBatch(maximumBytes: 128 * 1024, maximumBlocks: 96)
+        precondition(!opening.isAtEnd && scan.headings == ["install": prefix.utf8.count])
+        while true {
+            if try scan.scanBatch(maximumBytes: 127, maximumBlocks: 8).isAtEnd { break }
+        }
+        let secondOffset = prefix.utf8.count + first.utf8.count
+        precondition(scan.headings == ["install": prefix.utf8.count, "install-1": secondOffset,
+                                       "install-1-1": secondOffset + second.utf8.count])
+        // First key + base (7 + 7) and the numbered duplicate (9) fit exactly.
+        var capped = MarkdownScanner(file: file, limits: .init(headingBytes: 23))
+        _ = try capped.scanBatch(maximumBytes: 128 * 1024, maximumBlocks: 512)
+        precondition(capped.headings == ["install": prefix.utf8.count, "install-1": secondOffset])
+        precondition(capped.incompleteMetadata == [.headings])
+
+        let reader = ReaderView(frame: NSRect(x: 0, y: 0, width: 820, height: 600))
+        defer { reader.cancel() }
+        try await reader.load(url)
+        let scroll = reader.subviews.first as! NSScrollView
+        func visible(_ value: String) -> NSTextView? {
+            scroll.documentView!.subviews.first {
+                $0.frame.intersects(scroll.contentView.bounds) && ($0.subviews.first as? NSTextView)?.string == value
+            }?.subviews.first as? NSTextView
+        }
+        // Both destinations display “Install”; only the first carries the outbound link.
+        func waitForHeading(destination: String?) async throws {
+            for _ in 0..<600 {
+                if reader.isIndexComplete, let heading = visible("Install") {
+                    let link = heading.textStorage!.attribute(.link, at: 0, effectiveRange: nil) as? URL
+                    if link?.relativeString == destination { return }
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            preconditionFailure("Did not reach the expected Install heading")
+        }
+        let link = visible("second")!
+        let target = link.textStorage!.attribute(.link, at: 0, effectiveRange: nil) as! URL
+        precondition(reader.textView(link, clickedOnLink: target, at: 0))
+        try await waitForHeading(destination: nil)
+        reader.jump(to: "install")
+        try await waitForHeading(destination: "guide.md")
     }
 
     /// Run real TextKit layout without opening a window, changing a default, or
